@@ -175,6 +175,49 @@ defmodule TemporalEx.Client.ConnectionTest do
       end
     end
 
+    test "accepts plain PEM cert and PKCS#8 key as-is" do
+      {cert_pem, key_pem} = real_pem_pair()
+      config = %{client_cert_pem_b64: cert_pem, client_key_pem_b64: key_pem}
+
+      {cert_path, key_path, temp_files} = Connection.resolve_client_mtls_files(config)
+
+      assert File.read!(cert_path) == String.trim(cert_pem)
+      assert File.read!(key_path) == String.trim(key_pem)
+      assert [{:Certificate, _, _}] = :public_key.pem_decode(File.read!(cert_path))
+      assert [{:PrivateKeyInfo, _, _}] = :public_key.pem_decode(File.read!(key_path))
+      Connection.cleanup_temp_pem_files(temp_files)
+    end
+
+    test "trims surrounding whitespace from plain PEM" do
+      {cert_pem, key_pem} = real_pem_pair()
+
+      config = %{
+        client_cert_pem_b64: "  \n" <> cert_pem <> "\n\n",
+        client_key_pem_b64: "\t" <> key_pem
+      }
+
+      {cert_path, key_path, temp_files} = Connection.resolve_client_mtls_files(config)
+
+      assert File.read!(cert_path) == String.trim(cert_pem)
+      assert File.read!(key_path) == String.trim(key_pem)
+      Connection.cleanup_temp_pem_files(temp_files)
+    end
+
+    test "base64 PEM still decodes byte for byte" do
+      {cert_pem, key_pem} = real_pem_pair()
+
+      config = %{
+        client_cert_pem_b64: Base.encode64(cert_pem),
+        client_key_pem_b64: Base.encode64(key_pem)
+      }
+
+      {cert_path, key_path, temp_files} = Connection.resolve_client_mtls_files(config)
+
+      assert File.read!(cert_path) == cert_pem
+      assert File.read!(key_path) == key_pem
+      Connection.cleanup_temp_pem_files(temp_files)
+    end
+
     test "raises for invalid base64" do
       config = %{client_cert_pem_b64: "!!!invalid!!!", client_key_pem_b64: "also-invalid"}
 
@@ -277,5 +320,15 @@ defmodule TemporalEx.Client.ConnectionTest do
     test "handles nil/empty paths gracefully" do
       assert :ok = Connection.cleanup_temp_pem_files([nil, ""])
     end
+  end
+
+  # A self-signed cert and its PKCS#8 key, as cert-manager writes them to a TLS Secret.
+  defp real_pem_pair do
+    %{cert: cert_der, key: key} =
+      :public_key.pkix_test_root_cert(~c"temporal-client", [{:key, {:rsa, 2048, 65_537}}])
+
+    cert_pem = :public_key.pem_encode([{:Certificate, cert_der, :not_encrypted}])
+    key_pem = :public_key.pem_encode([:public_key.pem_entry_encode(:PrivateKeyInfo, key)])
+    {cert_pem, key_pem}
   end
 end
