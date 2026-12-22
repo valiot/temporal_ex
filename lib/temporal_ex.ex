@@ -39,7 +39,8 @@ defmodule TemporalEx do
     * `:target` — Temporal server address (default: `"localhost:7233"`)
     * `:namespace` — Default namespace (default: `"default"`)
     * `:api_key` — API key or Bearer token
-    * `:tls` — Map/keyword list with `:client_cert_pem_b64`, `:client_key_pem_b64`, `:ca_cert_file`
+    * `:tls` — Map/keyword list with `:client_cert_pem_b64`, `:client_key_pem_b64`, `:ca_cert_file`.
+      The cert and key take plain PEM or base64-encoded PEM.
     * `:identity` — Client identity string
     * `:data_converter` — Module implementing `TemporalEx.DataConverter`
       (default: `TemporalEx.DataConverter.Json`)

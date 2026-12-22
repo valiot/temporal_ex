@@ -137,6 +137,9 @@ For Temporal Cloud or self-hosted TLS:
 }
 ```
 
+`client_cert_pem_b64` and `client_key_pem_b64` accept either plain PEM (for
+example a Kubernetes TLS Secret's `tls.crt`/`tls.key`) or base64-encoded PEM.
+
 Temporal Cloud domains (`.tmprl.cloud`, `.api.temporal.io`) automatically use HTTPS.
 
 ## API

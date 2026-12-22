@@ -79,7 +79,10 @@ defmodule TemporalEx.Client.Connection do
   end
 
   @doc """
-  Resolves mTLS client certificate and key from base64-encoded config values.
+  Resolves mTLS client certificate and key from config values.
+
+  Each value is either plain PEM (text starting with `-----BEGIN`, used as-is
+  after trimming surrounding whitespace) or base64-encoded PEM.
 
   Writes decoded PEM data to temporary files and returns their paths.
 
@@ -87,8 +90,8 @@ defmodule TemporalEx.Client.Connection do
   """
   @spec resolve_client_mtls_files(map()) :: {String.t() | nil, String.t() | nil, [String.t()]}
   def resolve_client_mtls_files(config) when is_map(config) do
-    cert_pem = decode_b64_value(Map.get(config, :client_cert_pem_b64), "client_cert")
-    key_pem = decode_b64_value(Map.get(config, :client_key_pem_b64), "client_key")
+    cert_pem = decode_pem_value(Map.get(config, :client_cert_pem_b64), "client_cert")
+    key_pem = decode_pem_value(Map.get(config, :client_key_pem_b64), "client_key")
 
     cond do
       present?(cert_pem) and present?(key_pem) ->
@@ -204,13 +207,25 @@ defmodule TemporalEx.Client.Connection do
     end
   end
 
-  defp decode_b64_value(nil, _label), do: nil
-  defp decode_b64_value("", _label), do: nil
+  defp decode_pem_value(nil, _label), do: nil
+  defp decode_pem_value("", _label), do: nil
 
-  defp decode_b64_value(value, label) when is_binary(value) do
+  defp decode_pem_value(value, label) when is_binary(value) do
+    trimmed = String.trim(value)
+
+    if String.starts_with?(trimmed, "-----BEGIN"),
+      do: trimmed,
+      else: decode_base64_pem!(value, label)
+  end
+
+  defp decode_base64_pem!(value, label) do
     case Base.decode64(value, ignore: :whitespace) do
-      {:ok, decoded} -> decoded
-      :error -> raise ArgumentError, "Invalid base64 value for Temporal #{label}"
+      {:ok, decoded} ->
+        decoded
+
+      :error ->
+        raise ArgumentError,
+              "Temporal #{label} must be plain PEM (starting with -----BEGIN) or base64-encoded PEM"
     end
   end
 

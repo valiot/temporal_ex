@@ -51,7 +51,8 @@ defmodule TemporalEx.Client do
     * `:namespace` — Default namespace (default: `"default"`)
     * `:api_key` — API key or Bearer token for auth
     * `:tls` — TLS/mTLS config map with keys `:client_cert_pem_b64`,
-      `:client_key_pem_b64`, `:ca_cert_file`
+      `:client_key_pem_b64`, `:ca_cert_file`. The cert and key take plain
+      PEM or base64-encoded PEM.
     * `:identity` — Client identity string
     * `:data_converter` — Module implementing `TemporalEx.DataConverter`
       (default: `TemporalEx.DataConverter.Json`)
