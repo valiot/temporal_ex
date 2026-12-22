@@ -2,7 +2,7 @@
 
 ## 0.3.2 [2026-12-21]
 
-- [Improvement] The `:tls` options `:client_cert_pem_b64` and `:client_key_pem_b64` now also accept plain PEM, so a cert-manager-renewed Kubernetes TLS Secret can feed them directly. A value starting with `-----BEGIN` is used as-is; anything else is base64-decoded as before.
+- [Improvement] The `:tls` options `:client_cert_pem_b64` and `:client_key_pem_b64` now also accept plain PEM, so a cert-manager-renewed Kubernetes TLS Secret can feed them directly. Surrounding whitespace is trimmed, and a value that then starts with `-----BEGIN` is used as PEM; anything else is base64-decoded as before.
 - [Improvement] Refreshed dependencies: `temporalio` 1.64.1 → 1.64.6, `grpc` 1.0.6 → 1.1.0, `gun` 2.4.1 → 2.7.0, `cowlib` 2.21.0 → 2.24.0, `telemetry` 1.4.2 → 1.4.3, plus dev tools (`ex_doc` 0.40.5, `dialyxir` 1.4.9).
 
 ## 0.3.1 [2026-11-14]
