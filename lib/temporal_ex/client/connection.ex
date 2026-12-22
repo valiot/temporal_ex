@@ -220,8 +220,12 @@ defmodule TemporalEx.Client.Connection do
 
   defp decode_base64_pem!(value, label) do
     case Base.decode64(value, ignore: :whitespace) do
-      {:ok, decoded} -> decoded
-      :error -> raise ArgumentError, "Invalid base64 value for Temporal #{label}"
+      {:ok, decoded} ->
+        decoded
+
+      :error ->
+        raise ArgumentError,
+              "Temporal #{label} must be plain PEM (starting with -----BEGIN) or base64-encoded PEM"
     end
   end
 

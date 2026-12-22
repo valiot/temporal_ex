@@ -221,7 +221,7 @@ defmodule TemporalEx.Client.ConnectionTest do
     test "raises for invalid base64" do
       config = %{client_cert_pem_b64: "!!!invalid!!!", client_key_pem_b64: "also-invalid"}
 
-      assert_raise ArgumentError, ~r/Invalid base64/, fn ->
+      assert_raise ArgumentError, ~r/must be plain PEM .* or base64-encoded PEM/, fn ->
         Connection.resolve_client_mtls_files(config)
       end
     end
