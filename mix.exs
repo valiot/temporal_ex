@@ -1,31 +1,40 @@
 defmodule TemporalEx.MixProject do
   use Mix.Project
 
+  @source_url "https://github.com/valiot/temporal_ex"
+
   def project do
     [
       app: :temporal_ex,
-      version: "0.3.2",
-      elixir: "~> 1.15",
+      version: "0.3.3",
+      elixir: "~> 1.18",
       start_permanent: Mix.env() == :prod,
       description: "Ergonomic Temporal client SDK for Elixir",
+      source_url: @source_url,
       package: package(),
+      docs: docs(),
       deps: deps(),
-      dialyzer: [plt_add_apps: [:ex_unit]],
       elixirc_paths: elixirc_paths(Mix.env())
     ]
   end
 
   def application do
     [
-      extra_applications: [:logger],
-      mod: {TemporalEx.Application, []}
+      extra_applications: [:logger]
     ]
   end
 
   defp package do
     [
       licenses: ["MIT"],
-      links: %{"GitHub" => "https://github.com/valiot/temporal_ex"}
+      links: %{"GitHub" => @source_url}
+    ]
+  end
+
+  defp docs do
+    [
+      main: "readme",
+      extras: ["README.md", "CHANGELOG.md", "LICENSE"]
     ]
   end
 
@@ -41,7 +50,6 @@ defmodule TemporalEx.MixProject do
       {:jason, "~> 1.4"},
 
       # Dev/Test
-      {:mox, "~> 1.0", only: :test},
       {:ex_doc, "~> 0.31", only: :dev, runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false}

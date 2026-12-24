@@ -2,9 +2,10 @@ defmodule TemporalEx do
   @moduledoc """
   Ergonomic Temporal client SDK for Elixir.
 
-  Provides a high-level, protobuf-free API for interacting with Temporal
-  workflow services. Users work with plain Elixir terms — maps, keyword
-  lists, strings — and never need to construct protobuf structs.
+  Provides a high-level API for interacting with Temporal workflow services.
+  Users work with plain Elixir terms — maps, keyword lists, strings — and never
+  need to construct protobuf structs. Descriptions, histories and listings come
+  back as Temporal's own protobuf structs.
 
   ## Quick Start
 
@@ -23,30 +24,25 @@ defmodule TemporalEx do
       # Interact with the workflow
       :ok = TemporalEx.WorkflowHandle.signal(handle, "my-signal", [%{data: 1}])
       {:ok, description} = TemporalEx.WorkflowHandle.describe(handle)
-      {:ok, result} = TemporalEx.WorkflowHandle.result(handle)
+      {:ok, [result]} = TemporalEx.WorkflowHandle.result(handle)
   """
 
-  alias TemporalEx.{Client, WorkflowHandle, ScheduleHandle}
+  alias Temporal.Api.Workflowservice.V1.{
+    SignalWithStartWorkflowExecutionRequest,
+    StartWorkflowExecutionRequest
+  }
+
+  alias TemporalEx.{Client, ScheduleHandle, WorkflowHandle}
   alias TemporalEx.Converter.{Common, Payload, Schedule}
   alias TemporalEx.Converter.TaskQueue, as: TaskQueueConverter
   alias TemporalEx.Error
 
   @doc """
-  Starts a supervised client process connected to a Temporal server.
+  Starts a client process linked to the caller. It connects on the first RPC.
 
-  ## Options
+  To run it under your own supervisor, use `TemporalEx.Client` as a child.
 
-    * `:target` — Temporal server address (default: `"localhost:7233"`)
-    * `:namespace` — Default namespace (default: `"default"`)
-    * `:api_key` — API key or Bearer token
-    * `:tls` — Map/keyword list with `:client_cert_pem_b64`, `:client_key_pem_b64`, `:ca_cert_file`.
-      The cert and key take plain PEM or base64-encoded PEM.
-    * `:identity` — Client identity string
-    * `:data_converter` — Module implementing `TemporalEx.DataConverter`
-      (default: `TemporalEx.DataConverter.Json`)
-    * `:name` — GenServer registration name
-    * `:call_timeout` — Default timeout in ms for every RPC; a per-call
-      `:timeout` overrides it (default: 5000)
+  Takes the options of `TemporalEx.Client.start_link/1`.
 
   ## Examples
 
@@ -87,12 +83,23 @@ defmodule TemporalEx do
     * `:memo` — Map of memo fields
     * `:search_attributes` — Map of search attribute fields
     * `:start_delay` — Delay before starting the workflow in seconds
-    * `:request_id` — Idempotency key
-    * `:identity` — Caller identity
-    * `:id_reuse_policy` — Workflow ID reuse policy atom
-    * `:id_conflict_policy` — Workflow ID conflict policy atom
+    * `:request_id` — Idempotency key (default: generated). Pass your own to make
+      repeated calls to this function start one workflow
+    * `:identity` — Caller identity (default: the client's)
+    * `:id_reuse_policy` — What to do when a finished workflow has this ID:
+      `:WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE` (the server's default),
+      `:WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE_FAILED_ONLY` or
+      `:WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE`
+    * `:id_conflict_policy` — What to do when a running workflow has this ID:
+      `:WORKFLOW_ID_CONFLICT_POLICY_FAIL` (the server's default),
+      `:WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING` or
+      `:WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING`
     * `:cron_schedule` — Cron schedule string
+    * `:namespace` — Override the client's namespace
     * `:timeout` — RPC timeout in ms (default: the client's `:call_timeout`)
+
+  Returns a handle to the run it started. See `TemporalEx.WorkflowHandle` for
+  what that means once the workflow continues as new.
 
   ## Examples
 
@@ -104,54 +111,16 @@ defmodule TemporalEx do
   @spec start_workflow(GenServer.server(), String.t(), list(), keyword()) ::
           {:ok, WorkflowHandle.t()} | {:error, Error.t()}
   def start_workflow(client, workflow_type, args, opts) when is_list(opts) do
-    workflow_id = Keyword.fetch!(opts, :id)
-    task_queue = Keyword.fetch!(opts, :task_queue)
-    converter = Client.data_converter(client)
-    namespace = Keyword.get(opts, :namespace) || Client.namespace(client)
+    fields = start_fields(client, workflow_type, args, opts)
 
-    request = %Temporal.Api.Workflowservice.V1.StartWorkflowExecutionRequest{
-      namespace: namespace,
-      workflow_id: workflow_id,
-      workflow_type: Common.workflow_type(workflow_type),
-      task_queue: Common.task_queue(task_queue),
-      input: if(args == [], do: nil, else: Payload.encode(args, converter)),
-      workflow_execution_timeout: Common.to_duration(Keyword.get(opts, :execution_timeout)),
-      workflow_run_timeout: Common.to_duration(Keyword.get(opts, :run_timeout)),
-      workflow_task_timeout: Common.to_duration(Keyword.get(opts, :task_timeout)),
-      retry_policy: Common.to_retry_policy(Keyword.get(opts, :retry_policy)),
-      memo: Common.to_memo(Keyword.get(opts, :memo), converter),
-      search_attributes:
-        Common.to_search_attributes(Keyword.get(opts, :search_attributes), converter),
-      workflow_start_delay: Common.to_duration(Keyword.get(opts, :start_delay)),
-      request_id: Keyword.get(opts, :request_id, ""),
-      identity: Keyword.get(opts, :identity, ""),
-      workflow_id_reuse_policy:
-        Keyword.get(opts, :id_reuse_policy, :WORKFLOW_ID_REUSE_POLICY_UNSPECIFIED),
-      workflow_id_conflict_policy:
-        Keyword.get(opts, :id_conflict_policy, :WORKFLOW_ID_CONFLICT_POLICY_UNSPECIFIED),
-      cron_schedule: Keyword.get(opts, :cron_schedule, "")
-    }
-
-    case Client.rpc(client, :start_workflow_execution, request, rpc_opts(namespace, opts)) do
-      {:ok, response} ->
-        handle = %WorkflowHandle{
-          client: client,
-          workflow_id: workflow_id,
-          run_id: response.run_id,
-          namespace: namespace
-        }
-
-        {:ok, handle}
-
-      {:error, err} ->
-        {:error, Error.from_rpc_error(err, context: :workflow)}
-    end
+    start(client, :start_workflow_execution, struct!(StartWorkflowExecutionRequest, fields), opts)
   end
 
   @doc """
   Returns a `WorkflowHandle` for an existing workflow execution.
 
   This does not make any RPC calls — it simply creates the handle struct.
+  Without a `run_id` it means whichever run of the workflow is current.
 
   ## Examples
 
@@ -181,65 +150,92 @@ defmodule TemporalEx do
     * `args` — List of workflow arguments
     * `signal_name` — Signal name to send
     * `signal_args` — List of signal arguments
-    * `opts` — Same options as `start_workflow/4`
+    * `opts` — Same options as `start_workflow/4`. Temporal refuses
+      `id_conflict_policy: :WORKFLOW_ID_CONFLICT_POLICY_FAIL` here
   """
   @spec signal_with_start(GenServer.server(), String.t(), list(), String.t(), list(), keyword()) ::
           {:ok, WorkflowHandle.t()} | {:error, Error.t()}
   def signal_with_start(client, workflow_type, args, signal_name, signal_args, opts)
       when is_list(opts) do
-    workflow_id = Keyword.fetch!(opts, :id)
-    task_queue = Keyword.fetch!(opts, :task_queue)
-    converter = Client.data_converter(client)
-    namespace = Keyword.get(opts, :namespace) || Client.namespace(client)
-
-    request = %Temporal.Api.Workflowservice.V1.SignalWithStartWorkflowExecutionRequest{
-      namespace: namespace,
-      workflow_id: workflow_id,
-      workflow_type: Common.workflow_type(workflow_type),
-      task_queue: Common.task_queue(task_queue),
-      input: if(args == [], do: nil, else: Payload.encode(args, converter)),
+    signal_fields = [
       signal_name: signal_name,
-      signal_input: if(signal_args == [], do: nil, else: Payload.encode(signal_args, converter)),
+      signal_input:
+        if(signal_args == [],
+          do: nil,
+          else: Payload.encode(signal_args, Client.data_converter(client))
+        )
+    ]
+
+    fields = signal_fields ++ start_fields(client, workflow_type, args, opts)
+
+    start(
+      client,
+      :signal_with_start_workflow_execution,
+      struct!(SignalWithStartWorkflowExecutionRequest, fields),
+      opts
+    )
+  end
+
+  # One list for both start requests, so that neither can miss an option.
+  defp start_fields(client, workflow_type, args, opts) do
+    converter = Client.data_converter(client)
+
+    [
+      namespace: namespace(client, opts),
+      workflow_id: Keyword.fetch!(opts, :id),
+      workflow_type: Common.workflow_type(workflow_type),
+      task_queue: Common.task_queue(Keyword.fetch!(opts, :task_queue)),
+      input: if(args == [], do: nil, else: Payload.encode(args, converter)),
       workflow_execution_timeout: Common.to_duration(Keyword.get(opts, :execution_timeout)),
       workflow_run_timeout: Common.to_duration(Keyword.get(opts, :run_timeout)),
       workflow_task_timeout: Common.to_duration(Keyword.get(opts, :task_timeout)),
       retry_policy: Common.to_retry_policy(Keyword.get(opts, :retry_policy)),
       memo: Common.to_memo(Keyword.get(opts, :memo), converter),
-      search_attributes:
-        Common.to_search_attributes(Keyword.get(opts, :search_attributes), converter),
+      search_attributes: Common.to_search_attributes(Keyword.get(opts, :search_attributes)),
+      workflow_start_delay: Common.to_duration(Keyword.get(opts, :start_delay)),
       request_id: Keyword.get(opts, :request_id, ""),
       identity: Keyword.get(opts, :identity, ""),
+      workflow_id_reuse_policy:
+        Keyword.get(opts, :id_reuse_policy, :WORKFLOW_ID_REUSE_POLICY_UNSPECIFIED),
+      workflow_id_conflict_policy:
+        Keyword.get(opts, :id_conflict_policy, :WORKFLOW_ID_CONFLICT_POLICY_UNSPECIFIED),
       cron_schedule: Keyword.get(opts, :cron_schedule, "")
-    }
+    ]
+  end
 
-    case Client.rpc(
-           client,
-           :signal_with_start_workflow_execution,
-           request,
-           rpc_opts(namespace, opts)
-         ) do
+  defp start(client, rpc_name, request, opts) do
+    case Client.rpc(client, rpc_name, request, rpc_opts(request.namespace, opts)) do
       {:ok, response} ->
         handle = %WorkflowHandle{
           client: client,
-          workflow_id: workflow_id,
+          workflow_id: request.workflow_id,
           run_id: response.run_id,
-          namespace: namespace
+          namespace: request.namespace
         }
 
         {:ok, handle}
 
       {:error, err} ->
-        {:error, Error.from_rpc_error(err, context: :workflow)}
+        {:error,
+         Error.from_rpc_error(err,
+           context: :workflow,
+           workflow_id: request.workflow_id,
+           namespace: request.namespace
+         )}
     end
   end
 
   @doc """
   Lists workflow executions matching a visibility query.
 
+  Returns Temporal's `WorkflowExecutionInfo` structs and the token of the next
+  page, `""` after the last one.
+
   ## Options
 
     * `:page_size` — Maximum number of results per page (default: 100)
     * `:next_page_token` — Token for pagination
+    * `:namespace` — Override the client's namespace
     * `:timeout` — RPC timeout in ms (default: the client's `:call_timeout`)
 
   ## Examples
@@ -249,7 +245,7 @@ defmodule TemporalEx do
   @spec list_workflows(GenServer.server(), String.t(), keyword()) ::
           {:ok, list(), binary()} | {:error, Error.t()}
   def list_workflows(client, query, opts \\ []) do
-    namespace = Keyword.get(opts, :namespace) || Client.namespace(client)
+    namespace = namespace(client, opts)
 
     request = %Temporal.Api.Workflowservice.V1.ListWorkflowExecutionsRequest{
       namespace: namespace,
@@ -263,7 +259,7 @@ defmodule TemporalEx do
         {:ok, response.executions, response.next_page_token}
 
       {:error, err} ->
-        {:error, Error.from_rpc_error(err, context: :workflow)}
+        {:error, Error.from_rpc_error(err, context: :workflow, namespace: namespace)}
     end
   end
 
@@ -272,6 +268,7 @@ defmodule TemporalEx do
 
   ## Options
 
+    * `:namespace` — Override the client's namespace
     * `:timeout` — RPC timeout in ms (default: the client's `:call_timeout`)
 
   ## Examples
@@ -281,7 +278,7 @@ defmodule TemporalEx do
   @spec count_workflows(GenServer.server(), String.t(), keyword()) ::
           {:ok, integer()} | {:error, Error.t()}
   def count_workflows(client, query, opts \\ []) do
-    namespace = Keyword.get(opts, :namespace) || Client.namespace(client)
+    namespace = namespace(client, opts)
 
     request = %Temporal.Api.Workflowservice.V1.CountWorkflowExecutionsRequest{
       namespace: namespace,
@@ -293,7 +290,7 @@ defmodule TemporalEx do
         {:ok, response.count}
 
       {:error, err} ->
-        {:error, Error.from_rpc_error(err, context: :workflow)}
+        {:error, Error.from_rpc_error(err, context: :workflow, namespace: namespace)}
     end
   end
 
@@ -336,7 +333,7 @@ defmodule TemporalEx do
     * `:type` — `:workflow` (default) | `:activity` | `:nexus`
     * `:report_stats` — include backlog/rate stats (default `true`)
     * `:namespace` — override the client's namespace
-    * `:timeout` — RPC timeout in ms
+    * `:timeout` — RPC timeout in ms (default: the client's `:call_timeout`)
 
   ## Examples
 
@@ -349,7 +346,7 @@ defmodule TemporalEx do
   @spec describe_task_queue(GenServer.server(), String.t(), keyword()) ::
           {:ok, map()} | {:error, Error.t()}
   def describe_task_queue(client, task_queue_name, opts \\ []) do
-    namespace = Keyword.get(opts, :namespace) || Client.namespace(client)
+    namespace = namespace(client, opts)
     request = TaskQueueConverter.to_describe_request(namespace, task_queue_name, opts)
 
     case Client.rpc(client, :describe_task_queue, request, rpc_opts(namespace, opts)) do
@@ -357,7 +354,7 @@ defmodule TemporalEx do
         {:ok, TaskQueueConverter.from_describe_response(response)}
 
       {:error, err} ->
-        {:error, Error.from_rpc_error(err)}
+        {:error, Error.from_rpc_error(err, namespace: namespace)}
     end
   end
 
@@ -374,35 +371,43 @@ defmodule TemporalEx do
 
   ## Options (required)
 
-    * `:spec` — When the schedule triggers (keyword list):
+    * `:action` — What to run (keyword list):
+      * `:workflow_type` — Workflow type name (required)
+      * `:workflow_id` — Workflow ID (required)
+      * `:task_queue` — Task queue name (required)
+      * `:args` — List of workflow arguments
+      * and the rest of `TemporalEx.Converter.Schedule.to_schedule_action/2`
+
+  ## Options (optional)
+
+    * `:spec` — When the schedule triggers (keyword list). Without it the
+      schedule runs only when it is triggered:
       * `:intervals` — List of interval specs: `[[every: 60]]` (seconds) or `[[every: 60, offset: 10]]`
       * `:calendars` — List of calendar specs: `[[hour: "8", minute: "30"]]`
       * `:cron_expressions` — List of cron strings: `["0 */5 * * *"]`
       * `:timezone` — Timezone name: `"America/Chicago"`
       * `:jitter` — Max random jitter in seconds
       * `:start_time` / `:end_time` — `DateTime` bounds
-
-    * `:action` — What to run (keyword list):
-      * `:workflow_type` — Workflow type name (required)
-      * `:workflow_id` — Workflow ID (required)
-      * `:task_queue` — Task queue name (required)
-      * `:args` — List of workflow arguments
-
-  ## Options (optional)
+      * and the rest of `TemporalEx.Converter.Schedule.to_schedule_spec/1`
 
     * `:policies` — Scheduling policies (keyword list):
       * `:overlap_policy` — `:skip`, `:buffer_one`, `:buffer_all`, `:cancel_other`, `:terminate_other`, `:allow_all`
       * `:catchup_window` — Seconds
       * `:pause_on_failure` — Boolean
+      * `:keep_original_workflow_id` — Boolean, see
+        `TemporalEx.Converter.Schedule.to_schedule_policies/1`
 
     * `:state` — Initial state:
       * `:paused` — Boolean
       * `:notes` — String
+      * `:limited_actions` / `:remaining_actions` — Boolean and integer: stop
+        after that many runs
 
     * `:memo` — Map of memo fields
     * `:search_attributes` — Map of search attributes
-    * `:identity` — Caller identity
-    * `:request_id` — Idempotency key
+    * `:identity` — Caller identity (default: the client's)
+    * `:request_id` — Idempotency key (default: generated)
+    * `:namespace` — Override the client's namespace
     * `:timeout` — RPC timeout in ms (default: the client's `:call_timeout`)
 
   ## Examples
@@ -422,26 +427,27 @@ defmodule TemporalEx do
           {:ok, ScheduleHandle.t()} | {:error, Error.t()}
   def create_schedule(client, schedule_id, opts) when is_list(opts) do
     converter = Client.data_converter(client)
-    namespace = Keyword.get(opts, :namespace) || Client.namespace(client)
+    namespace = namespace(client, opts)
 
-    schedule_opts =
-      [
-        spec: Keyword.get(opts, :spec),
-        action: Keyword.get(opts, :action),
-        policies: Keyword.get(opts, :policies),
-        state: Keyword.get(opts, :state)
-      ]
-      |> Enum.reject(fn {_k, v} -> is_nil(v) end)
+    # Temporal accepts a schedule without an action, and it never runs anything.
+    action =
+      Keyword.get(opts, :action) || raise ArgumentError, "create_schedule/3 needs an :action"
+
+    schedule_opts = [
+      spec: Keyword.get(opts, :spec),
+      action: action,
+      policies: Keyword.get(opts, :policies),
+      state: Keyword.get(opts, :state)
+    ]
 
     request = %Temporal.Api.Workflowservice.V1.CreateScheduleRequest{
       namespace: namespace,
       schedule_id: schedule_id,
       schedule: Schedule.to_schedule(schedule_opts, converter),
       memo: Common.to_memo(Keyword.get(opts, :memo), converter),
-      search_attributes:
-        Common.to_search_attributes(Keyword.get(opts, :search_attributes), converter),
+      search_attributes: Common.to_search_attributes(Keyword.get(opts, :search_attributes)),
       identity: Keyword.get(opts, :identity, ""),
-      request_id: Keyword.get_lazy(opts, :request_id, &Common.request_id/0)
+      request_id: Keyword.get(opts, :request_id, "")
     }
 
     case Client.rpc(client, :create_schedule, request, rpc_opts(namespace, opts)) do
@@ -455,7 +461,12 @@ defmodule TemporalEx do
         {:ok, handle}
 
       {:error, err} ->
-        {:error, Error.from_rpc_error(err, context: :schedule)}
+        {:error,
+         Error.from_rpc_error(err,
+           context: :schedule,
+           schedule_id: schedule_id,
+           namespace: namespace
+         )}
     end
   end
 
@@ -481,10 +492,16 @@ defmodule TemporalEx do
   @doc """
   Lists schedules matching an optional query.
 
+  Returns Temporal's `ScheduleListEntry` structs and the token of the next page,
+  `""` after the last one.
+
   ## Options
 
+    * `:query` — Visibility query, e.g. `"TemporalSchedulePaused = true"`
+      (default: all schedules)
     * `:page_size` — Maximum results per page (default: 100)
     * `:next_page_token` — Pagination token
+    * `:namespace` — Override the client's namespace
     * `:timeout` — RPC timeout in ms (default: the client's `:call_timeout`)
 
   ## Examples
@@ -494,7 +511,7 @@ defmodule TemporalEx do
   @spec list_schedules(GenServer.server(), keyword()) ::
           {:ok, list(), binary()} | {:error, Error.t()}
   def list_schedules(client, opts \\ []) do
-    namespace = Keyword.get(opts, :namespace) || Client.namespace(client)
+    namespace = namespace(client, opts)
 
     request = %Temporal.Api.Workflowservice.V1.ListSchedulesRequest{
       namespace: namespace,
@@ -508,9 +525,11 @@ defmodule TemporalEx do
         {:ok, response.schedules, response.next_page_token}
 
       {:error, err} ->
-        {:error, Error.from_rpc_error(err, context: :schedule)}
+        {:error, Error.from_rpc_error(err, context: :schedule, namespace: namespace)}
     end
   end
+
+  defp namespace(client, opts), do: Keyword.get(opts, :namespace) || Client.namespace(client)
 
   defp rpc_opts(namespace, opts) do
     [namespace: namespace] ++ Keyword.take(opts, [:timeout])

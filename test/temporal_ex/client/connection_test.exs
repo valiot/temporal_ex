@@ -94,9 +94,9 @@ defmodule TemporalEx.Client.ConnectionTest do
       assert File.exists?(cert_path)
       assert File.exists?(key_path)
 
-      # Verify file permissions
-      {:ok, %{mode: cert_mode}} = File.stat(cert_path)
-      assert Bitwise.band(cert_mode, 0o777) == 0o600
+      for path <- [cert_path, key_path] do
+        assert Bitwise.band(File.stat!(path).mode, 0o777) == 0o600
+      end
 
       # Cleanup
       Connection.cleanup_temp_pem_files(temp_files)
@@ -228,11 +228,46 @@ defmodule TemporalEx.Client.ConnectionTest do
   end
 
   describe "format_connect_error/1" do
-    test "formats ASN.1 TLS errors" do
-      error = {:down, {{:badmatch, {:error, {:asn1, :some_reason}}}, [], []}}
-      result = Connection.format_connect_error(error)
-      assert result =~ "ASN.1 parse failure"
-      assert result =~ "Regenerate"
+    # Erlang's own error quotes the bytes it could not decode.
+    test "explains a key that Erlang cannot parse without quoting it" do
+      {cert_pem, _key_pem} = real_pem_pair()
+      ec_key = :public_key.generate_key({:namedCurve, :secp256r1})
+      der = :public_key.der_encode(:ECPrivateKey, ec_key)
+
+      # An EC key under the header of a PKCS#8 one.
+      key_pem =
+        "-----BEGIN PRIVATE KEY-----\n#{Base.encode64(der)}\n-----END PRIVATE KEY-----"
+
+      # Accepts the TCP connection, which is as far as the client gets.
+      {:ok, listener} = :gen_tcp.listen(0, ip: {127, 0, 0, 1})
+      {:ok, port} = :inet.port(listener)
+      server = "https://127.0.0.1:#{port}"
+
+      {opts, temp_files} =
+        Connection.grpc_connect_opts(server, %{
+          client_cert_pem_b64: cert_pem,
+          client_key_pem_b64: key_pem
+        })
+
+      {:error, reason} = GRPC.Stub.connect(server, opts)
+      message = Connection.format_connect_error(reason)
+
+      assert message =~ "ASN.1 parse failure in :keyfile"
+      assert message =~ "Regenerate"
+
+      secret = ec_key |> elem(2) |> :binary.bin_to_list() |> Enum.join(", ")
+      assert inspect(reason, limit: :infinity) =~ secret
+      refute message =~ secret
+
+      Connection.cleanup_temp_pem_files(temp_files)
+    end
+
+    test "does not blame the client certificate for a broken CA file" do
+      reason = {:down, {:shutdown, {:options, {:cacertfile, ~c"/ca.pem", {:error, {:asn1, :x}}}}}}
+      message = Connection.format_connect_error(reason)
+
+      assert message =~ ":cacertfile"
+      refute message =~ "client certificate"
     end
 
     test "formats generic errors" do
@@ -248,21 +283,64 @@ defmodule TemporalEx.Client.ConnectionTest do
       assert Keyword.has_key?(opts, :adapter_opts)
     end
 
-    test "includes credentials for https server" do
-      {opts, _temp_files} = Connection.grpc_connect_opts("https://cloud.temporal.io:7233", %{})
-      assert Keyword.has_key?(opts, :cred)
+    test "verifies an https server against the CA file, or the bundled CAs" do
+      server = "https://cloud.temporal.io:7233"
+
+      {opts, _temp_files} = Connection.grpc_connect_opts(server, %{})
+      assert opts[:cred].ssl[:verify] == :verify_peer
+      assert opts[:cred].ssl[:cacertfile] == CAStore.file_path()
+
+      {opts, _temp_files} = Connection.grpc_connect_opts(server, %{ca_cert_file: __ENV__.file})
+      assert opts[:cred].ssl[:verify] == :verify_peer
+      assert opts[:cred].ssl[:cacertfile] == __ENV__.file
     end
 
-    test "passes connect_retry to adapter_opts" do
-      {opts, _} = Connection.grpc_connect_opts("localhost:7233", %{connect_retry: 3})
-      adapter_opts = Keyword.get(opts, :adapter_opts)
-      assert Keyword.get(adapter_opts, :retry) == 3
+    test "a client certificate turns TLS on for a target without https" do
+      config = %{
+        client_cert_pem_b64: Base.encode64("cert"),
+        client_key_pem_b64: Base.encode64("key")
+      }
+
+      {opts, [cert_path, key_path]} = Connection.grpc_connect_opts("temporal:7233", config)
+
+      assert opts[:cred].ssl[:verify] == :verify_peer
+      assert opts[:cred].ssl[:certfile] == cert_path
+      assert opts[:cred].ssl[:keyfile] == key_path
+      Connection.cleanup_temp_pem_files([cert_path, key_path])
+    end
+
+    # grpc's backoff would wait two minutes before a first retry, and gun would
+    # hold requests for that long instead of refusing them.
+    test "leaves reconnecting to the client, unless told otherwise" do
+      {opts, _} = Connection.grpc_connect_opts("localhost:7233", %{})
+      assert opts[:adapter_opts][:retry] == 0
+
+      {opts, _} = Connection.grpc_connect_opts("localhost:7233", %{adapter_opts: [retry: 100]})
+      assert opts[:adapter_opts][:retry] == 100
+    end
+
+    # gun's own default is to wait forever, in a process that nobody stops.
+    test "limits every step of a connect to the time grpc waits for it" do
+      for {caller_opts, timeout} <- [{[], 5_000}, {[await_timeout: 9_000], 9_000}] do
+        {opts, _} = Connection.grpc_connect_opts("temporal:7233", %{adapter_opts: caller_opts})
+
+        for step <- [:domain_lookup_timeout, :connect_timeout, :tls_handshake_timeout] do
+          assert {step, opts[:adapter_opts][step]} == {step, timeout}
+        end
+      end
+    end
+
+    test "lets a long poll finish on a connection that the server recycles" do
+      {opts, _} = Connection.grpc_connect_opts("localhost:7233", %{})
+      longest_poll = 20_000
+
+      assert opts[:adapter_opts][:http2_opts].closing_timeout > longest_poll
     end
 
     test "turns on HTTP/2 keepalive that closes a connection with an unanswered ping" do
       {opts, _} = Connection.grpc_connect_opts("localhost:7233", %{})
 
-      assert opts[:adapter_opts][:http2_opts] == %{keepalive: 30_000, keepalive_tolerance: 1}
+      assert %{keepalive: 30_000, keepalive_tolerance: 1} = opts[:adapter_opts][:http2_opts]
     end
 
     test "merges caller http2_opts over the keepalive defaults" do
@@ -271,33 +349,8 @@ defmodule TemporalEx.Client.ConnectionTest do
           adapter_opts: [http2_opts: [keepalive: 10_000, max_frame_size_received: 32_768]]
         })
 
-      assert opts[:adapter_opts][:http2_opts] == %{
-               keepalive: 10_000,
-               keepalive_tolerance: 1,
-               max_frame_size_received: 32_768
-             }
-    end
-  end
-
-  describe "parse_non_negative_integer/2" do
-    test "returns integer as-is when non-negative" do
-      assert Connection.parse_non_negative_integer(42, 0) == 42
-    end
-
-    test "returns default for negative integer" do
-      assert Connection.parse_non_negative_integer(-1, 0) == 0
-    end
-
-    test "parses string integers" do
-      assert Connection.parse_non_negative_integer("42", 0) == 42
-    end
-
-    test "returns default for non-numeric string" do
-      assert Connection.parse_non_negative_integer("abc", 0) == 0
-    end
-
-    test "returns default for nil" do
-      assert Connection.parse_non_negative_integer(nil, 5) == 5
+      assert %{keepalive: 10_000, keepalive_tolerance: 1, max_frame_size_received: 32_768} =
+               opts[:adapter_opts][:http2_opts]
     end
   end
 
@@ -313,12 +366,8 @@ defmodule TemporalEx.Client.ConnectionTest do
       refute File.exists?(path)
     end
 
-    test "handles empty list" do
-      assert :ok = Connection.cleanup_temp_pem_files([])
-    end
-
-    test "handles nil/empty paths gracefully" do
-      assert :ok = Connection.cleanup_temp_pem_files([nil, ""])
+    test "a file that is already gone is not an error" do
+      assert :ok = Connection.cleanup_temp_pem_files(["/nowhere/gone.pem"])
     end
   end
 

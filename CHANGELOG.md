@@ -1,5 +1,32 @@
 # CHANGELOG
 
+## 0.3.3 [2026-12-24]
+
+- [Fix] A retried RPC is no longer applied twice. When Temporal recycles a connection (about every five minutes) the reply to an RPC can be lost and the client sends it again: one `signal` was recorded twice, and `start_workflow` answered `WorkflowAlreadyStarted` for the workflow it had just started. Every request that has a `request_id` field now carries one, generated when none is given (`nil` and `""` count as none). `WorkflowHandle.reset/2` failed without one, so it works as documented now.
+- [Fix] A `terminate` or `delete` that may have reached the server is not sent again, because Temporal has no `request_id` for them. The second copy answered "not found" after the first had succeeded, or ended a workflow that was started with the same ID in the meantime. The caller now gets the connection error. The same goes for any other request without a `request_id` that is sent with `TemporalEx.Client.rpc/4` and changes something, like a workflow update.
+- [Fix] `:timeout` covers the whole call: the wait for a connection, the RPC and its retry. The retry used to get all of it again, so a call could take twice as long.
+- [Fix] `WorkflowHandle.result/2` waits for as long as `:timeout` says. It used to give up after 20 seconds with `:no_close_event`. It also follows a workflow that continues as new, is retried or runs again on a cron schedule, as `:follow_runs` always documented, and accepts `timeout: :infinity`.
+- [Fix] The default data converter decodes what other SDKs send for `None`/`nil` (`binary/null`) and for raw bytes (`binary/plain`). A workflow that returned either crashed `result/2` and `query/4`. Both now return the converter's `{:error, reason}` for a payload it cannot decode.
+- [Fix] An unknown workflow or schedule whose ID contains the word "namespace" is `WorkflowNotFound` / `ScheduleNotFound`, not `NamespaceNotFound`.
+- [Fix] A failed query is `QueryFailed`. It came back as `RPCError{code: :invalid_argument}`, and `QueryFailed` was used for a workflow that could not be queried at all.
+- [Fix] A query refused by `:reject_condition` returns the new `TemporalEx.Error.QueryRejected` with the workflow's status, instead of `{:ok, nil}`.
+- [Fix] `signal_with_start/6` no longer drops `:id_reuse_policy`, `:id_conflict_policy` and `:start_delay`.
+- [Fix] The client's `:identity` is sent with every request. It was accepted and ignored.
+- [Fix] A server that does not answer while connecting gives `{:error, _}` instead of making the caller exit, which it did with the default options. Each such attempt also left a socket and a process behind.
+- [Fix] Long polls survive a connection recycle. They were cut off 15 seconds after it started.
+- [Fix] Search attributes work with a custom data converter: they are always sent as JSON, the only encoding Temporal accepts for them.
+- [Fix] `ScheduleHandle.pause/2` and `unpause/2` with a `nil` or empty `:note` do what they say. Temporal answered `:ok` and changed nothing.
+- [Fix] `create_schedule/3` raises without `:action`, which is required. It created a schedule that never ran anything.
+- [Fix] A client that fails to start because of a wrong `:ca_cert_file` no longer leaves the mTLS key in the temp directory, and the key is written only once its file is private. A key that Erlang cannot parse is no longer quoted in the error message, and the client's own crash report and `:sys.get_status/1` no longer show the API key.
+- [Fix] A failure to connect no longer reaches callers with its message wrapped in a second pair of quotes, and a duration such as `1.9999999999` no longer becomes an invalid one.
+- [Improvement] `WorkflowAlreadyStarted`, `WorkflowNotFound`, `ScheduleNotFound` and `NamespaceNotFound` fill in their ID fields, except for a duplicate `create_schedule/3`, and `RPCError` keeps the server's `details` for every status.
+- [Improvement] Options given as `nil` count as not given in `TemporalEx.Client.start_link/1`.
+- [Improvement] The README says which gun to use with grpc 1.1. The one it asks for loses the connection, with every request on it, when a request is answered after its caller timed out or died.
+- [Fix] The `:connect_retry` option is gone, and ignored if given. A small value such as `1` stopped the client from reconnecting for about two minutes after a dropped connection.
+- [Improvement] New `TemporalEx.Client.identity/1` and `TemporalEx.Converter.Payload.safe_decode/2`. `TemporalEx.Converter.Common.to_search_attributes` no longer takes a data converter.
+- [Improvement] Removed `WorkflowHandle.reset/1` and `ScheduleHandle.update/1`, which could only raise, the empty `TemporalEx.Application` and the unused `mox` test dependency.
+- [Improvement] Requires Elixir 1.18, as `googleapis`, a dependency of `grpc`, already did.
+
 ## 0.3.2 [2026-12-21]
 
 - [Improvement] The `:tls` options `:client_cert_pem_b64` and `:client_key_pem_b64` now also accept plain PEM, so a cert-manager-renewed Kubernetes TLS Secret can feed them directly. Surrounding whitespace is trimmed, and a value that then starts with `-----BEGIN` is used as PEM; anything else is base64-decoded as before.
@@ -64,6 +91,6 @@
 - [New Feature] Initial release of the Temporal client SDK for Elixir.
 - [New Feature] `TemporalEx.Client` GenServer managing the gRPC connection and data converter.
 - [New Feature] Workflow lifecycle API: `start_workflow/4`, `TemporalEx.WorkflowHandle.signal/4`, `TemporalEx.WorkflowHandle.terminate/2`, `TemporalEx.WorkflowHandle.result/1`.
-- [New Feature] Workflow history retrieval via `TemporalEx.get_workflow_execution_history/3`.
+- [New Feature] Workflow history retrieval via `TemporalEx.WorkflowHandle.get_history/2`.
 - [New Feature] Payload / data converter layer (`TemporalEx.Converter.Payload`, `TemporalEx.Converter.Common`) with protobuf construction hidden from callers.
 - [Fix] Ensured the workflow service stub module is loaded before checking exports.
