@@ -262,6 +262,14 @@ defmodule TemporalEx.Client.ConnectionTest do
       Connection.cleanup_temp_pem_files(temp_files)
     end
 
+    test "does not blame the client certificate for a broken CA file" do
+      reason = {:down, {:shutdown, {:options, {:cacertfile, ~c"/ca.pem", {:error, {:asn1, :x}}}}}}
+      message = Connection.format_connect_error(reason)
+
+      assert message =~ ":cacertfile"
+      refute message =~ "client certificate"
+    end
+
     test "formats generic errors" do
       result = Connection.format_connect_error(:timeout)
       assert result == "Temporal connection error: :timeout"

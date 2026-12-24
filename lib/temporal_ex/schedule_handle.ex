@@ -206,7 +206,12 @@ defmodule TemporalEx.ScheduleHandle do
     rpc_opts = [namespace: request.namespace, timeout: Keyword.get(opts, :timeout)]
 
     with {:error, err} <- Client.rpc(handle.client, rpc_name, request, rpc_opts) do
-      {:error, Error.from_rpc_error(err, context: :schedule, schedule_id: handle.schedule_id)}
+      {:error,
+       Error.from_rpc_error(err,
+         context: :schedule,
+         schedule_id: handle.schedule_id,
+         namespace: request.namespace
+       )}
     end
   end
 

@@ -336,7 +336,8 @@ defmodule TemporalEx.WorkflowHandle do
        Error.from_rpc_error(err,
          context: :workflow,
          workflow_id: handle.workflow_id,
-         run_id: handle.run_id
+         run_id: handle.run_id,
+         namespace: request.namespace
        )}
     end
   end

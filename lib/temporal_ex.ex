@@ -216,7 +216,12 @@ defmodule TemporalEx do
         {:ok, handle}
 
       {:error, err} ->
-        {:error, Error.from_rpc_error(err, context: :workflow, workflow_id: request.workflow_id)}
+        {:error,
+         Error.from_rpc_error(err,
+           context: :workflow,
+           workflow_id: request.workflow_id,
+           namespace: request.namespace
+         )}
     end
   end
 
@@ -254,7 +259,7 @@ defmodule TemporalEx do
         {:ok, response.executions, response.next_page_token}
 
       {:error, err} ->
-        {:error, Error.from_rpc_error(err, context: :workflow)}
+        {:error, Error.from_rpc_error(err, context: :workflow, namespace: namespace)}
     end
   end
 
@@ -285,7 +290,7 @@ defmodule TemporalEx do
         {:ok, response.count}
 
       {:error, err} ->
-        {:error, Error.from_rpc_error(err, context: :workflow)}
+        {:error, Error.from_rpc_error(err, context: :workflow, namespace: namespace)}
     end
   end
 
@@ -349,7 +354,7 @@ defmodule TemporalEx do
         {:ok, TaskQueueConverter.from_describe_response(response)}
 
       {:error, err} ->
-        {:error, Error.from_rpc_error(err)}
+        {:error, Error.from_rpc_error(err, namespace: namespace)}
     end
   end
 
@@ -456,7 +461,12 @@ defmodule TemporalEx do
         {:ok, handle}
 
       {:error, err} ->
-        {:error, Error.from_rpc_error(err, context: :schedule, schedule_id: schedule_id)}
+        {:error,
+         Error.from_rpc_error(err,
+           context: :schedule,
+           schedule_id: schedule_id,
+           namespace: namespace
+         )}
     end
   end
 
@@ -515,7 +525,7 @@ defmodule TemporalEx do
         {:ok, response.schedules, response.next_page_token}
 
       {:error, err} ->
-        {:error, Error.from_rpc_error(err, context: :schedule)}
+        {:error, Error.from_rpc_error(err, context: :schedule, namespace: namespace)}
     end
   end
 

@@ -151,10 +151,14 @@ defmodule TemporalEx.ErrorTest do
       error =
         Error.from_rpc_error(
           %{status: 5, message: "Namespace 'prod' not found."},
-          context: :workflow
+          context: :workflow,
+          namespace: "prod"
         )
 
-      assert %Error.NamespaceNotFound{} = error
+      assert error == %Error.NamespaceNotFound{
+               namespace: "prod",
+               message: "Namespace 'prod' not found."
+             }
     end
 
     test "message mentioning 'namespace' beats :schedule context" do

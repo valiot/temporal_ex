@@ -148,8 +148,8 @@ defmodule TemporalEx.Error do
     * `:context` — caller operation kind, one of `:workflow`, `:schedule`, or
       `nil` (default). Used to disambiguate `ALREADY_EXISTS` / `NOT_FOUND`
       status codes when the gRPC error carries no typed detail.
-    * `:workflow_id`, `:run_id`, `:schedule_id` — what the operation was about,
-      for the fields of the same name in the error struct.
+    * `:workflow_id`, `:run_id`, `:schedule_id`, `:namespace` — what the operation
+      was about, for the fields of the same name in the error struct.
   """
   @spec from_rpc_error(term(), keyword()) :: t()
   def from_rpc_error(error, opts \\ [])
@@ -198,7 +198,7 @@ defmodule TemporalEx.Error do
     cond do
       namespace_not_found != nil ->
         %NamespaceNotFound{
-          namespace: presence(namespace_not_found.namespace),
+          namespace: presence(namespace_not_found.namespace) || opts[:namespace],
           message: message
         }
 
@@ -208,7 +208,7 @@ defmodule TemporalEx.Error do
       # surface on any call. Only at the start of the message, where the server
       # puts it: further on, "namespace" can be part of a workflow or schedule ID.
       details == [] and message =~ ~r/\Anamespace\b/i ->
-        %NamespaceNotFound{message: message}
+        %NamespaceNotFound{namespace: opts[:namespace], message: message}
 
       opts[:context] == :workflow ->
         %WorkflowNotFound{

@@ -196,7 +196,8 @@ defmodule TemporalEx.Client.Connection do
   # private key, so they must not get into a message.
   def format_connect_error(
         {:down, {:shutdown, {:options, {file_option, _path, {:error, {:asn1, _}}}}}}
-      ) do
+      )
+      when file_option in [:certfile, :keyfile] do
     "Temporal connection error: mTLS client certificate/key is not accepted by Erlang TLS " <>
       "(ASN.1 parse failure in :#{file_option}). " <>
       "Regenerate the Temporal client certificate/key pair or use API key auth."
