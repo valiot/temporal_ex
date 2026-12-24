@@ -53,7 +53,7 @@ defmodule TemporalEx.WorkflowHandle do
 
   @default_result_timeout 30_000
 
-  # The server answers a long poll this long before the poll's own timeout.
+  # Since 1.29 Temporal answers a long poll this long before the poll's own timeout.
   @poll_answer_margin 1_000
   # Between two polls, in case a server answers them at once.
   @poll_pause 200
@@ -277,8 +277,8 @@ defmodule TemporalEx.WorkflowHandle do
   ## Options
 
     * `:timeout` — How long to wait for the workflow to close, in milliseconds or
-      `:infinity` (default: 30000). `0` looks without waiting. A server that does
-      not answer adds up to a second
+      `:infinity` (default: 30000). `0` looks without waiting. A Temporal before
+      1.29 adds a second, and a server that does not answer adds two
     * `:follow_runs` — If `true`, goes on to the next run when this one
       continues as new, is retried, or runs again on its cron schedule
       (default: `true`)
@@ -405,15 +405,26 @@ defmodule TemporalEx.WorkflowHandle do
         {:ok, event}
 
       {:ok, response} ->
-        if Deadline.remaining(deadline) == 0 do
-          {:error, :no_close_event}
-        else
-          Process.sleep(poll_pause(deadline))
-          await_close_event(handle, deadline, response.next_page_token)
+        poll_again(handle, deadline, response.next_page_token)
+
+      # Temporal before 1.29 lets a poll run out of time without an answer. So does
+      # a server that is gone, hence the question whether this one still answers.
+      {:error, %Error.RPCError{code: :deadline_exceeded}} ->
+        with {:ok, _description} <- describe(handle, timeout: @poll_answer_margin) do
+          poll_again(handle, deadline, page_token)
         end
 
       {:error, _} = error ->
         error
+    end
+  end
+
+  defp poll_again(handle, deadline, page_token) do
+    if Deadline.remaining(deadline) == 0 do
+      {:error, :no_close_event}
+    else
+      Process.sleep(poll_pause(deadline))
+      await_close_event(handle, deadline, page_token)
     end
   end
 

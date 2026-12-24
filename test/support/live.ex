@@ -9,7 +9,7 @@ defmodule TemporalEx.Test.Live do
   alias TemporalEx.WorkflowHandle
 
   def connect(opts \\ []) do
-    {:ok, client} = TemporalEx.connect([target: "localhost:7233"] ++ opts)
+    {:ok, client} = TemporalEx.connect(Keyword.merge([target: "localhost:7233"], opts))
     client
   end
 

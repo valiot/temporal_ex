@@ -4,7 +4,7 @@ defmodule TemporalEx.WorkflowHandleTest do
   import TemporalEx.Test.Live
 
   alias TemporalEx.{Error, WorkflowHandle}
-  alias TemporalEx.Test.Worker
+  alias TemporalEx.Test.{TcpProxy, Worker}
 
   @moduletag :temporal
 
@@ -240,6 +240,35 @@ defmodule TemporalEx.WorkflowHandleTest do
 
       :ok = Worker.complete(client, queue, [{"json/plain", "1"}])
       assert {:ok, [1]} = WorkflowHandle.result(handle, timeout: 0)
+    end
+  end
+
+  # Temporal before 1.29 does not answer a poll that runs out of time.
+  describe "result/2 when a poll is not answered" do
+    setup %{client: client, queue: queue} do
+      {:ok, proxy} = start_supervised({TcpProxy, 7233})
+      handle = start_workflow(client, queue)
+      handle = %{handle | client: connect(target: "127.0.0.1:#{TcpProxy.port(proxy)}")}
+      {:ok, _} = WorkflowHandle.describe(handle)
+      %{handle: handle, proxy: proxy}
+    end
+
+    test "says that the workflow is running if the server still answers",
+         %{handle: handle, proxy: proxy} do
+      # The poll gives up after a second, and the next question after two.
+      :ok = TcpProxy.delay_replies(proxy, 1_200)
+
+      {elapsed_us, result} = :timer.tc(fn -> WorkflowHandle.result(handle, timeout: 0) end)
+
+      assert result == {:error, :no_close_event}
+      assert div(elapsed_us, 1_000) >= 1_000
+    end
+
+    test "says that the server does not answer otherwise", %{handle: handle, proxy: proxy} do
+      :ok = TcpProxy.blackhole(proxy)
+
+      assert {:error, %Error.RPCError{code: :deadline_exceeded}} =
+               WorkflowHandle.result(handle, timeout: 0)
     end
   end
 

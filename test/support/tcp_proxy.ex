@@ -5,7 +5,8 @@ defmodule TemporalEx.Test.TcpProxy do
   # what a client sees when a NAT or load balancer drops a flow without a RST.
   # `drop_replies/1` silences only what the server sends, so requests are still
   # applied. Connections accepted afterwards are forwarded normally, so a
-  # reconnect reaches the server.
+  # reconnect reaches the server. `delay_replies/2` holds back what the server
+  # sends for a while and then delivers all of it.
 
   use GenServer
 
@@ -18,6 +19,8 @@ defmodule TemporalEx.Test.TcpProxy do
   def blackhole(proxy), do: GenServer.call(proxy, {:silence, :both})
 
   def drop_replies(proxy), do: GenServer.call(proxy, {:silence, :replies})
+
+  def delay_replies(proxy, ms), do: GenServer.call(proxy, {:delay_replies, ms})
 
   # How many connections the proxy has accepted so far.
   def connections(proxy), do: GenServer.call(proxy, :connections)
@@ -41,6 +44,11 @@ defmodule TemporalEx.Test.TcpProxy do
   def handle_call({:silence, direction}, _from, state) do
     Enum.each(state.pipes, &send(&1, {:silence, direction}))
     {:reply, :ok, %{state | pipes: []}}
+  end
+
+  def handle_call({:delay_replies, ms}, _from, state) do
+    Enum.each(state.pipes, &send(&1, {:delay_replies, ms}))
+    {:reply, :ok, state}
   end
 
   def handle_call({:pipe, pid}, _from, state) do
@@ -75,11 +83,16 @@ defmodule TemporalEx.Test.TcpProxy do
       {:silence, direction} ->
         forward(downstream, upstream, direction)
 
+      # Until then the replies stay in the mailbox.
+      {:delay_replies, ms} ->
+        Process.send_after(self(), {:silence, nil}, ms)
+        forward(downstream, upstream, :delayed)
+
       {:tcp, ^downstream, data} ->
         unless silenced == :both, do: :gen_tcp.send(upstream, data)
         forward(downstream, upstream, silenced)
 
-      {:tcp, ^upstream, data} ->
+      {:tcp, ^upstream, data} when silenced != :delayed ->
         unless silenced, do: :gen_tcp.send(downstream, data)
         forward(downstream, upstream, silenced)
 
