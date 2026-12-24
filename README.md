@@ -119,16 +119,22 @@ the number of unanswered pings after which gun closes the connection.
 The client sends an RPC again, once, on a new connection and within the same
 timeout, when:
 
-- the connection was gone or closing before the RPC was sent. Temporal recycles
-  every connection about every five minutes, so this is routine
-- the connection died before the reply: keepalive gave up on it, or a recycle
-  lost the reply. The server may have applied the first copy
+- it was never sent, because the connection was gone or closing. Temporal
+  recycles every connection about every five minutes, so this is routine
+- the connection died before the reply, because keepalive gave up on it or a
+  recycle lost the reply, and a second copy does no harm: the RPC only reads, or
+  carries a `request_id`
 
 Every request that starts, signals, cancels or resets a workflow, or changes a
-schedule, carries a `request_id`, so Temporal does not apply it twice. It is
-generated unless you pass `:request_id`. Pass your own when *you* may repeat the
-call. A repeated `terminate` or `delete` has none, and answers "not found" when
-the first copy had succeeded.
+schedule, carries a `request_id`, by which Temporal recognises the second copy.
+It is generated unless you pass `:request_id`. Pass your own when *you* may repeat
+the call. The run that received a request is what remembers its ID, so a signal
+without a run ID can still arrive twice if the workflow continued as new in
+between.
+
+`terminate` and `delete` have no `request_id` in Temporal's API. When the
+connection dies under one of them the call returns a
+`%TemporalEx.Error.RPCError{}`, and it may or may not have taken effect.
 
 When the server closes the TCP connection in the middle of an RPC, the call
 usually returns `%TemporalEx.Error.RPCError{code: 13}` instead. Depending on

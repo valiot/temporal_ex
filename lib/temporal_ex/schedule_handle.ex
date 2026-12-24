@@ -174,6 +174,9 @@ defmodule TemporalEx.ScheduleHandle do
   @doc """
   Deletes the schedule. Workflows it already started keep running.
 
+  When the connection is lost before the reply, it may have been deleted although
+  this returns an error.
+
   ## Options
 
     * `:identity` — Caller identity (default: the client's)

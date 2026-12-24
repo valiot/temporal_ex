@@ -22,9 +22,11 @@ defmodule TemporalEx.Client do
       `rpc/4` call reconnects and retries once — callers typically never see a
       one-shot transport blip
 
-  The server may already have applied a request that is retried: a recycle can
-  lose the reply to it. Temporal recognises the second copy by its
-  `request_id`, so `rpc/4` puts one on every request that has that field.
+  A request whose connection died may already have been applied: a recycle can
+  lose the reply to it. Temporal recognises a second copy by its `request_id`, so
+  `rpc/4` puts one on every request that has that field. One that changes
+  something and has no such field, like a terminate or a delete, is retried only
+  if it was never sent.
 
   When the peer closes the TCP connection in the middle of an RPC, the caller
   usually gets `stream_error: :closed` (code 13). grpc can also report a dead
@@ -94,15 +96,15 @@ defmodule TemporalEx.Client do
   Sends an RPC to the Temporal WorkflowService.
 
   I/O runs in the calling process. On a transport-level channel death the
-  client invalidates the channel, reconnects, and retries the RPC **once**.
+  client invalidates the channel, reconnects, and retries the RPC **once**,
+  if a second copy of the request does no harm.
 
   `rpc_name` must be an atom matching a function on the WorkflowService stub
   (e.g., `:start_workflow_execution`).
 
   `request` is a pre-built protobuf request struct. An empty `identity` is
   filled with the client's, and an empty `request_id` with a generated one, so
-  that Temporal does not apply a retried request twice. An ID anywhere else in the
-  request, such as the `update_id` in the `meta` of an update, is yours to set.
+  that Temporal recognises a retried request.
 
   ## Options
 
@@ -159,9 +161,10 @@ defmodule TemporalEx.Client do
       # checkout is sent after this message, so it gets a new channel.
       if dead?, do: GenServer.cast(client, {:invalidate, channel})
 
-      if dead? and not retried? and Deadline.remaining(deadline) != 0,
-        do: do_rpc(client, rpc_name, request, namespace, deadline, true),
-        else: result
+      if dead? and not retried? and Deadline.remaining(deadline) != 0 and
+           (never_sent?(result) or repeatable?(rpc_name, request)),
+         do: do_rpc(client, rpc_name, request, namespace, deadline, true),
+         else: result
     end
   end
 
@@ -364,17 +367,31 @@ defmodule TemporalEx.Client do
        }}
   end
 
+  # RPCs that change nothing. A poll that is lost leaves its task to a later one.
+  @reads ~w(count_ describe_ get_ list_ poll_ query_ scan_)
+
+  # Whether it does no harm that the server gets a request twice. A second
+  # terminate or delete would answer "not found" although the first succeeded, or
+  # end a workflow that was started with the same ID in the meantime.
+  defp repeatable?(_rpc_name, %{request_id: _}), do: true
+
+  defp repeatable?(rpc_name, _request),
+    do: rpc_name |> Atom.to_string() |> String.starts_with?(@reads)
+
+  # Whether a request that `transport_dead_error?/1` is about never reached the
+  # server: refused, or sent to a connection process that no longer existed.
+  defp never_sent?({:error, %{status: status, message: message}}) do
+    refused_stream?(message) or preflight_refusal?(status, message) or
+      String.starts_with?(message, "connection_error: :noproc")
+  end
+
   # Whether an RPC result is a transport-layer failure the client should retry
   # once on a fresh channel (see `do_rpc/6`), as opposed to a real server-side
   # error the caller must handle. Matched by message, because the message is
   # what says what happened to the request:
   #
   #   * `connection_error: …` — the connection was gone before the request, or
-  #     died under it. In the second case the server may have applied it; the
-  #     `request_id` from `sign/2` makes the second copy harmless. Of the
-  #     requests this library sends without that field, reads are safe to repeat,
-  #     and a repeated terminate or delete answers "not found" although the first
-  #     copy succeeded.
+  #     died under it. In the second case the server may have applied it.
   #   * `no healthy connection available …` with `UNAVAILABLE` — grpc refuses an RPC
   #     *before sending it* when the channel's connection process is gone (`GRPC.Stub`'s
   #     private `fallback_channel/1`). Routine during Temporal's ~5-minute

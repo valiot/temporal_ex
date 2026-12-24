@@ -171,9 +171,9 @@ defmodule TemporalEx.WorkflowHandle do
   @doc """
   Terminates the workflow execution.
 
-  When the connection is lost before the reply, the request is sent again, and
-  a termination that had already succeeded then answers
-  `TemporalEx.Error.WorkflowNotFound`.
+  When the connection is lost before the reply, this returns an error although the
+  workflow may have been terminated. It is not sent again, because Temporal could
+  not tell the copy from a new request.
 
   ## Options
 
@@ -203,7 +203,8 @@ defmodule TemporalEx.WorkflowHandle do
   @doc """
   Deletes the workflow execution, its history included.
 
-  A running workflow is terminated first.
+  A running workflow is terminated first. When the connection is lost before the
+  reply, it may have been deleted although this returns an error.
   """
   @spec delete(t(), keyword()) :: :ok | {:error, Error.t()}
   def delete(%__MODULE__{} = handle, opts \\ []) do

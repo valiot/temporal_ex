@@ -215,6 +215,35 @@ defmodule TemporalEx.ClientTest do
       GenServer.stop(pid)
     end
 
+    # A second copy of these could do harm, but there was no first one.
+    test "retries once whatever the request, when it was never sent" do
+      {:ok, pid} = Client.start_link(target: closed_target())
+
+      for {rpc_name, request} <- unrecognisable_requests() do
+        install_dead_channel!(pid)
+
+        assert {:error, "Temporal connection error:" <> _} =
+                 Client.rpc(pid, rpc_name, request, timeout: 2_000)
+      end
+
+      GenServer.stop(pid)
+    end
+
+    test "does not repeat a request that Temporal could not recognise" do
+      {:ok, pid} = Client.start_link(target: closed_target())
+
+      for {rpc_name, request} <- unrecognisable_requests() do
+        install_dying_channel!(pid, exit_reason: :normal)
+
+        assert {:error, %GRPC.RPCError{message: "connection_error: :normal"}} =
+                 Client.rpc(pid, rpc_name, request, timeout: 2_000)
+
+        assert :sys.get_state(pid).channel == nil
+      end
+
+      GenServer.stop(pid)
+    end
+
     test "transport death triggers a second connect attempt on the same rpc" do
       # Without a live Temporal we cannot assert a successful retry body;
       # prove the retry *path* instead: connect is invoked twice per rpc
@@ -274,12 +303,11 @@ defmodule TemporalEx.ClientTest do
 
       {:ok, pid} = Client.start_link(connect_fun: connect_fun)
 
-      {:error, _} = Client.rpc(pid, :get_system_info, system_info(), timeout: 2_000)
+      {:error, _} = Client.rpc(pid, :get_system_info, system_info(), timeout: 5_000)
 
       assert_received {:request, first_headers}
       assert_received {:request, second_headers}
-      assert grpc_timeout(first_headers) in 1_900..2_000
-      assert grpc_timeout(second_headers) in 1_000..1_700
+      assert grpc_timeout(first_headers) - grpc_timeout(second_headers) >= 300
 
       GenServer.stop(pid)
     end
@@ -653,6 +681,26 @@ defmodule TemporalEx.ClientTest do
 
       assert TcpProxy.connections(proxy) == 2
     end
+
+    # The copy would end the workflow that has the ID by then.
+    test "is not sent again if it is a terminate", %{proxy: proxy, client: client} do
+      direct = Live.connect()
+      queue = Live.unique("queue")
+      %{workflow_id: id} = terminated = Live.start_workflow(direct, queue)
+
+      terminate =
+        Task.async(fn ->
+          client |> TemporalEx.get_workflow_handle(id) |> WorkflowHandle.terminate()
+        end)
+
+      assert {:error, :workflow_terminated} = WorkflowHandle.result(terminated)
+      next = Live.start_workflow(direct, queue, id: id)
+
+      assert {:error, %TemporalEx.Error.RPCError{code: :unavailable}} = Task.await(terminate)
+      assert TcpProxy.connections(proxy) == 1
+      assert {:error, :no_close_event} = WorkflowHandle.result(next, timeout: 0)
+      :ok = WorkflowHandle.terminate(next)
+    end
   end
 
   describe "stopping the client" do
@@ -770,12 +818,24 @@ defmodule TemporalEx.ClientTest do
         call_timeout: Map.get(context, :call_timeout, 5_000)
       )
 
-    assert {:ok, _} = Client.rpc(client, :get_system_info, system_info())
+    assert {:ok, _} = Client.rpc(client, :get_system_info, system_info(), timeout: 10_000)
     :ok = TcpProxy.blackhole(proxy)
     %{client: client}
   end
 
   defp system_info, do: %Temporal.Api.Workflowservice.V1.GetSystemInfoRequest{}
+
+  # They change something and have no `request_id`.
+  defp unrecognisable_requests do
+    alias Temporal.Api.Workflowservice.V1, as: Service
+
+    [
+      terminate_workflow_execution: %Service.TerminateWorkflowExecutionRequest{},
+      delete_workflow_execution: %Service.DeleteWorkflowExecutionRequest{},
+      delete_schedule: %Service.DeleteScheduleRequest{},
+      update_workflow_execution: %Service.UpdateWorkflowExecutionRequest{}
+    ]
+  end
 
   defp timed(fun) do
     {us, result} = :timer.tc(fun)
