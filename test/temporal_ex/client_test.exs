@@ -219,8 +219,11 @@ defmodule TemporalEx.ClientTest do
     test "retries once whatever the request, when it was never sent" do
       {:ok, pid} = Client.start_link(target: closed_target())
 
-      for {rpc_name, request} <- unrecognisable_requests() do
-        install_dead_channel!(pid)
+      # Dead before grpc looks, and between its look and its call.
+      deaths = [&install_dead_channel!/1, &install_dying_channel!(&1, exit_reason: :noproc)]
+
+      for {rpc_name, request} <- unrecognisable_requests(), install_channel! <- deaths do
+        install_channel!.(pid)
 
         assert {:error, "Temporal connection error:" <> _} =
                  Client.rpc(pid, rpc_name, request, timeout: 2_000)
@@ -508,10 +511,22 @@ defmodule TemporalEx.ClientTest do
              )
     end
 
+    # The same event in gun's other wording, which carries its reason after an error.
+    test "classifies a connection closed under the request as transport-dead" do
+      for reason <- [
+            ":closed",
+            "{:closed, {:error, :closed}}",
+            "{:closed, {:error, :econnreset}}"
+          ] do
+        assert Client.transport_dead_error?(
+                 {:error, %GRPC.RPCError{message: "stream_error: #{reason}"}}
+               )
+      end
+    end
+
     # A stream the peer refused before processing it: gun's `closing` state (the
     # HTTP/2 GOAWAY a keepAliveMaxConnectionAge recycle drives it into) or a
-    # `{:goaway, …}` above last_stream_id. Guaranteed not processed, so these
-    # retry rather than surface to the caller as `code: 13`.
+    # `{:goaway, …}` above last_stream_id.
     test "retries a refused / GOAWAY stream (guaranteed not processed)" do
       assert Client.transport_dead_error?(
                {:error, %GRPC.RPCError{message: "stream_error: :closing"}}
@@ -525,19 +540,14 @@ defmodule TemporalEx.ClientTest do
              )
     end
 
-    # A server-sent RST (`:cancel`) or a mid-flight `:closed` may have been
-    # processed before the reset — NOT retried; the caller sees `code: 13` and
-    # decides.
-    test "does not retry a server RST or mid-flight close (server outcome unknown)" do
+    # It ends one request on a connection that works. The caller sees `code: 13`
+    # and decides.
+    test "leaves a stream that the server reset for the caller" do
       refute Client.transport_dead_error?(
                {:error,
                 %GRPC.RPCError{
                   message: ~s(stream_error: {:stream_error, :cancel, "Stream reset by server."})
                 }}
-             )
-
-      refute Client.transport_dead_error?(
-               {:error, %GRPC.RPCError{message: "stream_error: :closed"}}
              )
     end
 
@@ -700,6 +710,61 @@ defmodule TemporalEx.ClientTest do
       assert TcpProxy.connections(proxy) == 1
       assert {:error, :no_close_event} = WorkflowHandle.result(next, timeout: 0)
       :ok = WorkflowHandle.terminate(next)
+    end
+  end
+
+  describe "an RPC whose connection is closed" do
+    @describetag :temporal
+
+    # gun reports the close twice, and each call gets the report that arrives
+    # first. With this many calls both occur.
+    test "is sent again, and a signal recorded once" do
+      {:ok, proxy} = start_supervised({TcpProxy, 7233})
+      {:ok, client} = Client.start_link(target: "127.0.0.1:#{TcpProxy.port(proxy)}")
+      handle = Live.start_workflow(Live.connect(), Live.unique("queue"))
+      recorded = fn -> length(Live.events(handle, :EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED)) end
+
+      for {how, total} <- [close: 10, reset: 20, close: 30, reset: 40] do
+        assert {:ok, _} = Client.rpc(client, :get_system_info, system_info())
+        :ok = TcpProxy.drop_replies(proxy)
+
+        signals =
+          for _ <- 1..10 do
+            Task.async(fn -> WorkflowHandle.signal(%{handle | client: client}, "s") end)
+          end
+
+        assert Live.eventually(fn -> recorded.() == total end)
+        :ok = TcpProxy.close(proxy, how)
+
+        assert Enum.uniq(Task.await_many(signals)) == [:ok]
+        assert recorded.() == total
+      end
+    end
+
+    test "is not sent again if it is a terminate" do
+      {:ok, proxy} = start_supervised({TcpProxy, 7233})
+      {:ok, client} = Client.start_link(target: "127.0.0.1:#{TcpProxy.port(proxy)}")
+      direct = Live.connect()
+      queue = Live.unique("queue")
+
+      for how <- [:close, :reset, :close, :reset] do
+        assert {:ok, _} = Client.rpc(client, :get_system_info, system_info())
+        %{workflow_id: id} = terminated = Live.start_workflow(direct, queue)
+        :ok = TcpProxy.drop_replies(proxy)
+
+        terminate =
+          Task.async(fn ->
+            client |> TemporalEx.get_workflow_handle(id) |> WorkflowHandle.terminate()
+          end)
+
+        assert {:error, :workflow_terminated} = WorkflowHandle.result(terminated)
+        next = Live.start_workflow(direct, queue, id: id)
+        :ok = TcpProxy.close(proxy, how)
+
+        assert {:error, %TemporalEx.Error.RPCError{}} = Task.await(terminate)
+        assert {:error, :no_close_event} = WorkflowHandle.result(next, timeout: 0)
+        :ok = WorkflowHandle.terminate(next)
+      end
     end
   end
 

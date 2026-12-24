@@ -27,11 +27,6 @@ defmodule TemporalEx.Client do
   `rpc/4` puts one on every request that has that field. One that changes
   something and has no such field, like a terminate or a delete, is retried only
   if it was never sent.
-
-  When the peer closes the TCP connection in the middle of an RPC, the caller
-  usually gets `stream_error: :closed` (code 13). grpc can also report a dead
-  connection, which is retried: it depends on which of gun's two messages about
-  the close arrives first.
   """
 
   use GenServer
@@ -367,6 +362,25 @@ defmodule TemporalEx.Client do
        }}
   end
 
+  # How the message of an RPC starts that its connection ended, not the server.
+  # In these cases the request was never sent:
+  @never_sent [
+    # it went to a connection process that no longer existed,
+    "connection_error: :noproc",
+    # or gun refused it, because an HTTP/2 GOAWAY is closing the connection (gun
+    # does so only with `retry: 0`, see `Connection.grpc_connect_opts/2`), or the
+    # GOAWAY says that the server did not get to it. Routine: Temporal, or an
+    # ingress in front of it, recycles every connection about every five minutes
+    # (`keepAliveMaxConnectionAge`).
+    "stream_error: :closing",
+    "stream_error: {:goaway,"
+  ]
+
+  # In these the connection died under it, so the server may have applied it. gun
+  # tells the request (`stream_error:`) and the connection's owner
+  # (`connection_error:`), and grpc passes on whichever arrives first.
+  @maybe_applied ["connection_error:", "stream_error: :closed", "stream_error: {:closed,"]
+
   # RPCs that change nothing. A poll that is lost leaves its task to a later one.
   @reads ~w(count_ describe_ get_ list_ poll_ query_ scan_)
 
@@ -378,64 +392,33 @@ defmodule TemporalEx.Client do
   defp repeatable?(rpc_name, _request),
     do: rpc_name |> Atom.to_string() |> String.starts_with?(@reads)
 
-  # Whether a request that `transport_dead_error?/1` is about never reached the
-  # server: refused, or sent to a connection process that no longer existed.
-  defp never_sent?({:error, %{status: status, message: message}}) do
-    refused_stream?(message) or preflight_refusal?(status, message) or
-      String.starts_with?(message, "connection_error: :noproc")
-  end
-
-  # Whether an RPC result is a transport-layer failure the client should retry
-  # once on a fresh channel (see `do_rpc/6`), as opposed to a real server-side
-  # error the caller must handle. Matched by message, because the message is
-  # what says what happened to the request:
+  # Whether an RPC failed because of its connection, so that the client should
+  # drop that and may send the request once more on a new one (see `do_rpc/6`), as
+  # opposed to an answer of the server that the caller must handle.
   #
-  #   * `connection_error: …` — the connection was gone before the request, or
-  #     died under it. In the second case the server may have applied it.
-  #   * `no healthy connection available …` with `UNAVAILABLE` — grpc refuses an RPC
-  #     *before sending it* when the channel's connection process is gone (`GRPC.Stub`'s
-  #     private `fallback_channel/1`). Routine during Temporal's ~5-minute
-  #     `keepAliveMaxConnectionAge` recycle.
-  #   * a *refused* stream — see `refused_stream?/1`.
+  # Not matched: a stream that the server reset (`{:stream_error, :cancel, …}`,
+  # "Stream reset by server"). That ends one request on a connection that works,
+  # when a proxy's own timeout runs out for example, so it is an answer.
   #
-  # Not matched by status: an `UNAVAILABLE` carrying none of the messages above
-  # is the server's own answer, so it stays caller-visible.
-  # The cost is coupling to upstream wording.
+  # Matched by message and not by status, because an `UNAVAILABLE` can be the
+  # server's own answer. The cost is coupling to upstream wording.
   #
   # `@doc false`: exposed only so the classification is unit-testable.
   @doc false
-  def transport_dead_error?({:error, %GRPC.RPCError{status: status, message: message}})
-      when is_binary(message) do
-    String.starts_with?(message, "connection_error:") or refused_stream?(message) or
-      preflight_refusal?(status, message)
-  end
+  def transport_dead_error?({:error, %GRPC.RPCError{message: message}} = result)
+      when is_binary(message),
+      do: never_sent?(result) or String.starts_with?(message, @maybe_applied)
 
   def transport_dead_error?(_), do: false
 
+  defp never_sent?({:error, %{status: status, message: message}}),
+    do: String.starts_with?(message, @never_sent) or preflight_refusal?(status, message)
+
+  # grpc refuses an RPC before sending it when the channel's connection process is
+  # gone (`GRPC.Stub`'s private `fallback_channel/1`). Routine during a recycle.
   defp preflight_refusal?(status, message) do
     status == GRPC.Status.unavailable() and
       String.starts_with?(message, "no healthy connection available")
-  end
-
-  # A `stream_error:` where gun refused the request *before the server could
-  # act on it*, so retrying it on a fresh connection is guaranteed not to
-  # double-execute:
-  #
-  #   * `:closing` — gun rejects the cast in its `closing` state (which it does
-  #     only with `retry: 0`, see `Connection.grpc_connect_opts/2`), the state
-  #     an HTTP/2 GOAWAY drives it into. This is the production case: a periodic
-  #     `keepAliveMaxConnectionAge` recycle on the Temporal frontend (or an
-  #     ingress in front of it) that otherwise leaks as `code: 13`.
-  #   * `{:goaway, …}` — a stream id above the GOAWAY `last_stream_id`, which
-  #     RFC 7540 guarantees the server did not process.
-  #
-  # Deliberately NOT matched: a server-sent RST (`{:stream_error, :cancel, …}`,
-  # "Stream reset by server") or a mid-flight `:closed`. The server may have
-  # processed the request before the reset — those keep surfacing as `code: 13`
-  # for the caller to decide.
-  defp refused_stream?(message) do
-    String.starts_with?(message, "stream_error:") and
-      (String.contains?(message, ":closing") or String.contains?(message, "{:goaway,"))
   end
 
   defp same_channel?(left, right) do

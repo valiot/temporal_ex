@@ -132,9 +132,9 @@ timeout, when:
 
 - it was never sent, because the connection was gone or closing. Temporal
   recycles every connection about every five minutes, so this is routine
-- the connection died before the reply, because keepalive gave up on it or a
-  recycle lost the reply, and a second copy does no harm: the RPC only reads, or
-  carries a `request_id`
+- the connection died before the reply, because the server or a proxy closed it,
+  keepalive gave up on it or a recycle lost the reply, and a second copy does no
+  harm: the RPC only reads, or carries a `request_id`
 
 Every request that starts, signals, cancels or resets a workflow, or changes a
 schedule, carries a `request_id`, by which Temporal recognises the second copy.
@@ -146,10 +146,6 @@ between.
 `terminate` and `delete` have no `request_id` in Temporal's API. When the
 connection dies under one of them the call returns a
 `%TemporalEx.Error.RPCError{}`, and it may or may not have taken effect.
-
-When the server closes the TCP connection in the middle of an RPC, the call
-usually returns `%TemporalEx.Error.RPCError{code: 13}` instead. Depending on
-timing it can be retried as well.
 
 ### TLS / mTLS
 
