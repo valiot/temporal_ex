@@ -165,7 +165,7 @@ defmodule TemporalEx.WorkflowHandleTest do
     end
   end
 
-  # What servers send that do not return the first run (seen on 1.25).
+  # What Temporal before 1.32 sends, which does not return the first run.
   test "from_start/3 takes the run it started for the first one" do
     alias Temporal.Api.Workflowservice.V1.StartWorkflowExecutionResponse, as: Response
     request = %{workflow_id: "w", namespace: "default"}

@@ -31,8 +31,8 @@ defmodule TemporalEx.WorkflowHandle do
 
   What makes the difference is `first_execution_run_id`, the run ID of the
   workflow's first run: `cancel/2` and `terminate/2` go by it, and not by
-  `run_id`, on any handle that has it. Older servers (seen on 1.25) do not return
-  it when the call joined a running workflow. Such a handle means one run.
+  `run_id`, on any handle that has it. Temporal before 1.32 does not return it when
+  the call joined a running workflow. Such a handle means one run.
 
   ## Timeouts
 
@@ -61,8 +61,8 @@ defmodule TemporalEx.WorkflowHandle do
           first_execution_run_id: String.t() | nil
         }
 
-  # The handle for the answer to a start. Older servers do not return the first
-  # run, but a run that the call started is the first one.
+  # The handle for the answer to a start. Temporal before 1.32 does not return the
+  # first run, but a run that the call started is the first one.
   @doc false
   def from_start(client, request, response) do
     first_execution_run_id =

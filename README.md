@@ -218,7 +218,9 @@ payloads. One that returns nothing gives `{:ok, []}` from `result`, or
 A workflow that continues as new goes on in a new run. `cancel`, `terminate` and
 `result` on the handle from `start_workflow` or `signal_with_start` follow it
 there; `signal`, `query` and `describe` stay with the run in the handle. To reach
-whichever run is current with those, get a handle without a run ID.
+whichever run is current with those, get a handle without a run ID. Do the same to
+cancel or terminate a workflow that `signal_with_start` found running, if your
+Temporal is older than 1.32: that handle means one run.
 
 ### Schedule Operations
 
@@ -364,8 +366,8 @@ mise exec -- temporal server start-dev --headless  # in another terminal
 mise exec -- mix test
 ```
 
-Most of the API is tested against that server. Without one on `localhost:7233`
-those tests are skipped, not failed.
+Most of the API is tested against that server, which has to be Temporal 1.32 or
+later. Without one on `localhost:7233` those tests are skipped, not failed.
 
 ## License
 
