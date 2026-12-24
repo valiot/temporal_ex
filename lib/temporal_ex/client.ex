@@ -64,8 +64,8 @@ defmodule TemporalEx.Client do
       clear text.
     * `:tls` — TLS/mTLS config map with keys `:client_cert_pem_b64`,
       `:client_key_pem_b64`, `:ca_cert_file`. The cert and key take plain
-      PEM or base64-encoded PEM, and giving both turns TLS on. `:ca_cert_file`
-      alone does not: it needs an `https://` target.
+      PEM or base64-encoded PEM. The CA certificate, or the cert and key, turn
+      TLS on; with an `http://` target the client does not start.
     * `:identity` — Name the client signs its requests with, shown in workflow
       histories (default: `"temporal_ex@<node>"`)
     * `:data_converter` — Module implementing `TemporalEx.DataConverter`

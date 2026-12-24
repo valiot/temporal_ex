@@ -83,6 +83,28 @@ defmodule TemporalEx.ClientTest do
       end
     end
 
+    test "speaks TLS when it is given only a CA certificate" do
+      {:ok, server} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port} = :inet.port(server)
+
+      {:ok, pid} =
+        Client.start_link(
+          target: "127.0.0.1:#{port}",
+          api_key: "s3cr3t",
+          tls: %{ca_cert_file: CAStore.file_path()}
+        )
+
+      spawn(fn -> Client.rpc(pid, :get_system_info, system_info()) end)
+      {:ok, socket} = :gen_tcp.accept(server, 5_000)
+      {:ok, <<first_byte, _::binary>>} = :gen_tcp.recv(socket, 0, 5_000)
+
+      # A TLS handshake. In plain text it would be the "P" of HTTP/2's "PRI".
+      assert first_byte == 22
+
+      :gen_tcp.close(socket)
+      GenServer.stop(pid)
+    end
+
     test "signs each call with the API key and the namespace of that call" do
       connect_fun = fn _server, _opts -> {:ok, dying_channel([])} end
       {:ok, pid} = Client.start_link(api_key: "s3cr3t", connect_fun: connect_fun)
@@ -136,6 +158,11 @@ defmodule TemporalEx.ClientTest do
 
       assert {:error, {:function_clause, _stacktrace}} =
                Client.start_link(tls: tls, api_key: :not_a_string)
+
+      for target <- ["http://temporal:7233", "HTTP://temporal:7233"] do
+        assert {:error, {%ArgumentError{message: "an http:// target" <> _}, _stacktrace}} =
+                 Client.start_link(tls: tls, target: target)
+      end
 
       assert File.ls!(tmp_dir) == []
     end

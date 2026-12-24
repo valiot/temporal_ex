@@ -168,18 +168,18 @@ For Temporal Cloud:
 example a Kubernetes TLS Secret's `tls.crt`/`tls.key`) or base64-encoded PEM.
 
 Temporal Cloud domains (`.tmprl.cloud`, `.api.temporal.io`) automatically use HTTPS.
-For any other server, TLS is on when the target starts with `https://` or when a
-client certificate and key are given (which an `http://` target does not take).
-`:ca_cert_file` alone does not turn it on:
+For any other server, TLS is on when the target starts with `https://`, or when
+`:tls` has a CA certificate or a client certificate and key:
 
 ```elixir
 {TemporalEx.Client,
-  target: "https://temporal.internal:7233",
+  target: "temporal.internal:7233",
   tls: %{ca_cert_file: "/path/to/ca.pem"}
 }
 ```
 
-Without TLS everything is sent in clear text, the `:api_key` included.
+Without TLS everything is sent in clear text, the `:api_key` included. An
+`http://` target means that, so a client that also has certificates does not start.
 
 ## API
 
