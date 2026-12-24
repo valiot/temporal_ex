@@ -3,6 +3,7 @@
 ## 0.4.0 [2026-12-24]
 
 - [Fix] Creating a schedule that exists returns `TemporalEx.Error.ScheduleAlreadyExists` with the schedule's ID. It returned `WorkflowAlreadyStarted`, without an ID. Code that matches that one for schedules has to change.
+- [Fix] `WorkflowHandle.cancel/2` and `terminate/2` on a handle from `start_workflow/4` or `signal_with_start/6` reach the workflow's current run after it continued as new, was retried, ran again on its cron schedule or was reset. `cancel` answered `:ok` and did nothing, and `terminate` answered `WorkflowNotFound`. The handle now carries the ID of the workflow's first run, so a later workflow with the same ID is never touched: while one is running, `cancel` on the old handle answers `WorkflowNotFound` and no longer `:ok`. Older servers (seen on 1.25) do not return that ID when the call joined a running workflow, and such a handle still means one run.
 
 ## 0.3.3 [2026-12-24]
 

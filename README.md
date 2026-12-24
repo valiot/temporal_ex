@@ -219,8 +219,10 @@ handle = TemporalEx.get_workflow_handle(client, "workflow-id", "run-id")
 payloads. One that returns nothing gives `{:ok, []}` from `result`, or
 `{:ok, [nil]}` if its SDK sends an explicit null, as Python's does for `None`.
 
-A handle from `start_workflow` means the run it started. To reach whichever run
-is current, after a continue-as-new for example, get a handle without a run ID.
+A workflow that continues as new goes on in a new run. `cancel`, `terminate` and
+`result` on the handle from `start_workflow` follow it there; `signal`, `query`
+and `describe` stay with the run that was started. To reach whichever run is
+current with those, get a handle without a run ID.
 
 ### Schedule Operations
 
