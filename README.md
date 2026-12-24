@@ -216,9 +216,9 @@ payloads. One that returns nothing gives `{:ok, []}` from `result`, or
 `{:ok, [nil]}` if its SDK sends an explicit null, as Python's does for `None`.
 
 A workflow that continues as new goes on in a new run. `cancel`, `terminate` and
-`result` on the handle from `start_workflow` follow it there; `signal`, `query`
-and `describe` stay with the run that was started. To reach whichever run is
-current with those, get a handle without a run ID.
+`result` on the handle from `start_workflow` or `signal_with_start` follow it
+there; `signal`, `query` and `describe` stay with the run in the handle. To reach
+whichever run is current with those, get a handle without a run ID.
 
 ### Schedule Operations
 

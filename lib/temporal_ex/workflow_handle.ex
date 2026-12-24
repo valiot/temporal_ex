@@ -14,17 +14,18 @@ defmodule TemporalEx.WorkflowHandle do
 
       handle = TemporalEx.get_workflow_handle(client, "my-workflow-123")
 
-  With a run ID it means that run, and only `result/2` goes on from there. The
-  handle that `TemporalEx.start_workflow/4` returns also knows which workflow its
-  run belongs to. When that workflow goes on in a new run, because it continues as
-  new, is retried, runs again on its cron schedule or is reset:
+  With a run ID it means that run, and only `result/2` goes on from there. A handle
+  that `TemporalEx.start_workflow/4` or `TemporalEx.signal_with_start/6` returns
+  also knows which workflow its run belongs to. When that workflow goes on in a new
+  run, because it continues as new, is retried, runs again on its cron schedule or
+  is reset:
 
     * `cancel/2` and `terminate/2` reach the current run. While another workflow
       with the same ID is running, they answer `TemporalEx.Error.WorkflowNotFound`
       and leave it alone
     * `result/2` follows to the last run, but not across a reset
     * `signal/4`, `query/4`, `describe/2`, `get_history/2` and `delete/2` stay with
-      the run that was started. A signal answers `WorkflowNotFound` once it is over
+      the run in the handle. A signal answers `WorkflowNotFound` once it is over
     * `reset/2` starts from that run, and terminates whichever run has the ID, even
       one of another workflow
 
@@ -178,7 +179,8 @@ defmodule TemporalEx.WorkflowHandle do
 
   Answers `:ok` for a closed workflow too, where it has no effect. If its ID was
   given to another workflow that is running, a handle from
-  `TemporalEx.start_workflow/4` gets `TemporalEx.Error.WorkflowNotFound`.
+  `TemporalEx.start_workflow/4` or `TemporalEx.signal_with_start/6` gets
+  `TemporalEx.Error.WorkflowNotFound`.
 
   ## Options
 
@@ -326,9 +328,9 @@ defmodule TemporalEx.WorkflowHandle do
   Returns the ID of the new run it creates. Whichever run has the workflow ID at
   that moment is terminated, even one of another workflow.
 
-  `cancel/2` and `terminate/2` on a handle from `TemporalEx.start_workflow/4` then
-  reach the new run. Everything else on the handle still means the old one,
-  `result/2` included.
+  `cancel/2` and `terminate/2` on a handle from `TemporalEx.start_workflow/4` or
+  `TemporalEx.signal_with_start/6` then reach the new run. Everything else on the
+  handle still means the old one, `result/2` included.
 
   ## Options
 
