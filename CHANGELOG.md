@@ -1,5 +1,9 @@
 # CHANGELOG
 
+## 0.4.0 [2026-12-24]
+
+- [Fix] Creating a schedule that exists returns `TemporalEx.Error.ScheduleAlreadyExists` with the schedule's ID. It returned `WorkflowAlreadyStarted`, without an ID. Code that matches that one for schedules has to change.
+
 ## 0.3.3 [2026-12-24]
 
 - [Fix] A retried RPC is no longer applied twice. When Temporal recycles a connection (about every five minutes) the reply to an RPC can be lost and the client sends it again: one `signal` was recorded twice, and `start_workflow` answered `WorkflowAlreadyStarted` for the workflow it had just started. Every request that has a `request_id` field now carries one, generated when none is given (`nil` and `""` count as none). `WorkflowHandle.reset/2` failed without one, so it works as documented now.

@@ -28,6 +28,13 @@ defmodule TemporalEx.ScheduleHandleTest do
     %{handle: handle, action: action}
   end
 
+  test "creating it again is ScheduleAlreadyExists", %{handle: handle, action: action} do
+    %{client: client, schedule_id: id} = handle
+
+    assert {:error, %Error.ScheduleAlreadyExists{schedule_id: ^id}} =
+             TemporalEx.create_schedule(client, id, action: action)
+  end
+
   test "create_schedule/3 stores what it is given", %{handle: handle, action: action} do
     description = describe(handle)
     schedule = description.schedule

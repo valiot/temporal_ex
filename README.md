@@ -11,7 +11,7 @@ Add `temporal_ex` to your list of dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:temporal_ex, "~> 0.3.3"}
+    {:temporal_ex, "~> 0.4.0"}
   ]
 end
 ```
@@ -311,7 +311,7 @@ Errors from Temporal are returned as typed structs:
 
 - `TemporalEx.Error.WorkflowAlreadyStarted`
 - `TemporalEx.Error.WorkflowNotFound` (also for a signal or a termination of a closed workflow)
-- `TemporalEx.Error.ScheduleAlreadyExists` (match `WorkflowAlreadyStarted` too: see its docs)
+- `TemporalEx.Error.ScheduleAlreadyExists`
 - `TemporalEx.Error.ScheduleNotFound`
 - `TemporalEx.Error.NamespaceNotFound`
 - `TemporalEx.Error.QueryFailed`
