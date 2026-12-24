@@ -70,7 +70,8 @@ defmodule TemporalEx.ErrorTest do
       assert %Error.RPCError{details: nil} = Error.from_rpc_error(%{status: 8, message: "m"})
     end
 
-    test "detail overrides context — WorkflowExecutionAlreadyStartedFailure beats :schedule context" do
+    # What Temporal sends for a duplicate schedule.
+    test "WorkflowExecutionAlreadyStartedFailure about a schedule → ScheduleAlreadyExists" do
       error =
         Error.from_rpc_error(
           %{
@@ -78,10 +79,11 @@ defmodule TemporalEx.ErrorTest do
             message: "already started",
             details: [detail(%WorkflowExecutionAlreadyStartedFailure{})]
           },
-          context: :schedule
+          context: :schedule,
+          schedule_id: "s-1"
         )
 
-      assert %Error.WorkflowAlreadyStarted{} = error
+      assert error == %Error.ScheduleAlreadyExists{schedule_id: "s-1", message: "already started"}
     end
   end
 

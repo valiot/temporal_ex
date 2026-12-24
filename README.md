@@ -11,7 +11,7 @@ Add `temporal_ex` to your list of dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:temporal_ex, "~> 0.3.3"}
+    {:temporal_ex, "~> 0.4.0"}
   ]
 end
 ```
@@ -132,9 +132,9 @@ timeout, when:
 
 - it was never sent, because the connection was gone or closing. Temporal
   recycles every connection about every five minutes, so this is routine
-- the connection died before the reply, because keepalive gave up on it or a
-  recycle lost the reply, and a second copy does no harm: the RPC only reads, or
-  carries a `request_id`
+- the connection died before the reply, because the server or a proxy closed it,
+  keepalive gave up on it or a recycle lost the reply, and a second copy does no
+  harm: the RPC only reads, or carries a `request_id`
 
 Every request that starts, signals, cancels or resets a workflow, or changes a
 schedule, carries a `request_id`, by which Temporal recognises the second copy.
@@ -146,10 +146,6 @@ between.
 `terminate` and `delete` have no `request_id` in Temporal's API. When the
 connection dies under one of them the call returns a
 `%TemporalEx.Error.RPCError{}`, and it may or may not have taken effect.
-
-When the server closes the TCP connection in the middle of an RPC, the call
-usually returns `%TemporalEx.Error.RPCError{code: 13}` instead. Depending on
-timing it can be retried as well.
 
 ### TLS / mTLS
 
@@ -172,18 +168,18 @@ For Temporal Cloud:
 example a Kubernetes TLS Secret's `tls.crt`/`tls.key`) or base64-encoded PEM.
 
 Temporal Cloud domains (`.tmprl.cloud`, `.api.temporal.io`) automatically use HTTPS.
-For any other server, TLS is on when the target starts with `https://` or when a
-client certificate and key are given (which an `http://` target does not take).
-`:ca_cert_file` alone does not turn it on:
+For any other server, TLS is on when the target starts with `https://`, or when
+`:tls` has a CA certificate or a client certificate and key:
 
 ```elixir
 {TemporalEx.Client,
-  target: "https://temporal.internal:7233",
+  target: "temporal.internal:7233",
   tls: %{ca_cert_file: "/path/to/ca.pem"}
 }
 ```
 
-Without TLS everything is sent in clear text, the `:api_key` included.
+Without TLS everything is sent in clear text, the `:api_key` included. An
+`http://` target means that, so a client that also has certificates does not start.
 
 ## API
 
@@ -219,8 +215,12 @@ handle = TemporalEx.get_workflow_handle(client, "workflow-id", "run-id")
 payloads. One that returns nothing gives `{:ok, []}` from `result`, or
 `{:ok, [nil]}` if its SDK sends an explicit null, as Python's does for `None`.
 
-A handle from `start_workflow` means the run it started. To reach whichever run
-is current, after a continue-as-new for example, get a handle without a run ID.
+A workflow that continues as new goes on in a new run. `cancel`, `terminate` and
+`result` on the handle from `start_workflow` or `signal_with_start` follow it
+there; `signal`, `query` and `describe` stay with the run in the handle. To reach
+whichever run is current with those, get a handle without a run ID. Do the same to
+cancel or terminate a workflow that `signal_with_start` found running, if your
+Temporal is older than 1.32: that handle means one run.
 
 ### Schedule Operations
 
@@ -311,7 +311,7 @@ Errors from Temporal are returned as typed structs:
 
 - `TemporalEx.Error.WorkflowAlreadyStarted`
 - `TemporalEx.Error.WorkflowNotFound` (also for a signal or a termination of a closed workflow)
-- `TemporalEx.Error.ScheduleAlreadyExists` (match `WorkflowAlreadyStarted` too: see its docs)
+- `TemporalEx.Error.ScheduleAlreadyExists`
 - `TemporalEx.Error.ScheduleNotFound`
 - `TemporalEx.Error.NamespaceNotFound`
 - `TemporalEx.Error.QueryFailed`
@@ -366,8 +366,8 @@ mise exec -- temporal server start-dev --headless  # in another terminal
 mise exec -- mix test
 ```
 
-Most of the API is tested against that server. Without one on `localhost:7233`
-those tests are skipped, not failed.
+Most of the API is tested against that server, which has to be Temporal 1.32 or
+later. Without one on `localhost:7233` those tests are skipped, not failed.
 
 ## License
 

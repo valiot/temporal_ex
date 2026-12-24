@@ -34,8 +34,8 @@ defmodule TemporalEx.Client.Connection do
   @http2_opts %{keepalive: 30_000, keepalive_tolerance: 1, closing_timeout: 70_000}
 
   @doc """
-  Normalizes a server address, auto-prepending `https://` for known
-  Temporal Cloud domains.
+  Normalizes a server address: a scheme in lower case, and `https://` in front of
+  known Temporal Cloud domains.
 
   ## Examples
 
@@ -50,10 +50,9 @@ defmodule TemporalEx.Client.Connection do
   """
   @spec normalize_server_address(String.t()) :: String.t()
   def normalize_server_address(server) when is_binary(server) do
-    if needs_https_prefix?(server) do
-      "https://" <> server
-    else
-      server
+    case String.split(server, "://", parts: 2) do
+      [scheme, address] -> String.downcase(scheme) <> "://" <> address
+      [address] -> if temporal_cloud?(address), do: "https://" <> address, else: address
     end
   end
 
@@ -61,19 +60,25 @@ defmodule TemporalEx.Client.Connection do
   Builds a `GRPC.Credential` for TLS/mTLS, along with a list of
   temporary PEM file paths to clean up on shutdown.
 
+  TLS is on for an `https://` server, and for one without a scheme when `config`
+  has a CA certificate or a client certificate and key.
+
   Returns `{credential | nil, temp_pem_file_paths}`.
   """
   @spec build_credential(String.t(), map()) :: {struct() | nil, [String.t()]}
   def build_credential(server, config) when is_map(config) do
-    # Before the key is written to disk: this can raise, and a client that fails
+    tls_files? = tls_files?(config)
+
+    # Before the key is written to disk: these can raise, and a client that fails
     # to start never cleans up.
+    if tls_files?, do: refuse_http!(server)
     ca_cert_file = resolve_ca_cert_file(config)
 
     {client_cert_file, client_key_file, temp_pem_files} =
       resolve_client_mtls_files(config)
 
     credential =
-      if tls_server?(server) or (client_cert_file && client_key_file) do
+      if tls_server?(server) or tls_files? do
         ssl_opts =
           []
           |> put_ssl_opt(:verify, :verify_peer)
@@ -209,21 +214,37 @@ defmodule TemporalEx.Client.Connection do
 
   # Private helpers
 
-  defp needs_https_prefix?(server) do
-    !String.starts_with?(server, ["http://", "https://"]) and
-      String.contains?(server, [".tmprl.cloud", ".api.temporal.io"])
-  end
+  defp temporal_cloud?(address),
+    do: String.contains?(address, [".tmprl.cloud", ".api.temporal.io"])
 
   defp tls_server?(server), do: String.starts_with?(server, "https://")
 
+  defp tls_files?(config) do
+    Enum.any?([:ca_cert_file, :client_cert_pem_b64, :client_key_pem_b64], &given(config, &1))
+  end
+
+  # A blank value, such as an environment variable with nothing but a newline, is
+  # not given. The path can also be a charlist, as Erlang's own functions take it.
+  defp given(config, key) do
+    value = Map.get(config, key)
+    if value != nil and String.trim(to_string(value)) != "", do: value
+  end
+
+  # grpc raises for it too, but only when the first RPC connects.
+  defp refuse_http!("http://" <> _) do
+    raise ArgumentError, "an http:// target is never encrypted, so :tls cannot have certificates"
+  end
+
+  defp refuse_http!(_server), do: :ok
+
   defp resolve_ca_cert_file(config) do
-    case Map.get(config, :ca_cert_file) do
-      path when is_binary(path) and path != "" ->
+    case given(config, :ca_cert_file) do
+      nil ->
+        CAStore.file_path()
+
+      path ->
         ensure_file_exists!(path, :ca_cert_file)
         path
-
-      _ ->
-        CAStore.file_path()
     end
   end
 
