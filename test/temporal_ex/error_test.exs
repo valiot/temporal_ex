@@ -3,53 +3,71 @@ defmodule TemporalEx.ErrorTest do
 
   alias TemporalEx.Error
 
+  alias Temporal.Api.Errordetails.V1.{
+    NamespaceNotFoundFailure,
+    NotFoundFailure,
+    QueryFailedFailure,
+    WorkflowExecutionAlreadyStartedFailure
+  }
+
   # ── Helpers ─────────────────────────────────────────────────────────
 
-  defp detail(type_name) do
-    %Google.Protobuf.Any{
-      type_url: "type.googleapis.com/" <> type_name,
-      value: <<>>
-    }
-  end
-
-  @workflow_already_started "temporal.api.errordetails.v1.WorkflowExecutionAlreadyStartedFailure"
-  @namespace_not_found "temporal.api.errordetails.v1.NamespaceNotFoundFailure"
-  @query_failed "temporal.api.errordetails.v1.QueryFailedFailure"
+  defp detail(message), do: Protobuf.Any.pack(message)
 
   # ── Detail-driven classification (most authoritative) ───────────────
 
   describe "from_rpc_error/2 — error details" do
-    test "WorkflowExecutionAlreadyStartedFailure → WorkflowAlreadyStarted" do
+    test "WorkflowExecutionAlreadyStartedFailure → WorkflowAlreadyStarted with the run's ID" do
       error =
-        Error.from_rpc_error(%{
-          status: 6,
-          message: "already started",
-          details: [detail(@workflow_already_started)]
-        })
+        Error.from_rpc_error(
+          %{
+            status: 6,
+            message: "already started",
+            details: [detail(%WorkflowExecutionAlreadyStartedFailure{run_id: "run-1"})]
+          },
+          context: :workflow,
+          workflow_id: "wf-1"
+        )
 
-      assert %Error.WorkflowAlreadyStarted{message: "already started"} = error
+      assert error == %Error.WorkflowAlreadyStarted{
+               workflow_id: "wf-1",
+               run_id: "run-1",
+               message: "already started"
+             }
     end
 
-    test "NamespaceNotFoundFailure → NamespaceNotFound" do
+    test "NamespaceNotFoundFailure → NamespaceNotFound with the namespace" do
       error =
         Error.from_rpc_error(%{
           status: 5,
           message: "namespace missing",
-          details: [detail(@namespace_not_found)]
+          details: [detail(%NamespaceNotFoundFailure{namespace: "nope"})]
         })
 
-      assert %Error.NamespaceNotFound{message: "namespace missing"} = error
+      assert error == %Error.NamespaceNotFound{namespace: "nope", message: "namespace missing"}
     end
 
+    # Temporal reports it as INVALID_ARGUMENT.
     test "QueryFailedFailure → QueryFailed" do
       error =
         Error.from_rpc_error(%{
-          status: 9,
+          status: 3,
           message: "query exploded",
-          details: [detail(@query_failed)]
+          details: [detail(%QueryFailedFailure{})]
         })
 
       assert %Error.QueryFailed{message: "query exploded"} = error
+    end
+
+    test "are kept in an RPCError, whatever the status" do
+      details = [detail(%NotFoundFailure{})]
+
+      for status <- [3, 5, 7, 8, 9, 14] do
+        error = Error.from_rpc_error(%{status: status, message: "m", details: details})
+        assert %Error.RPCError{details: ^details} = error
+      end
+
+      assert %Error.RPCError{details: nil} = Error.from_rpc_error(%{status: 8, message: "m"})
     end
 
     test "detail overrides context — WorkflowExecutionAlreadyStartedFailure beats :schedule context" do
@@ -58,7 +76,7 @@ defmodule TemporalEx.ErrorTest do
           %{
             status: 6,
             message: "already started",
-            details: [detail(@workflow_already_started)]
+            details: [detail(%WorkflowExecutionAlreadyStartedFailure{})]
           },
           context: :schedule
         )
@@ -75,9 +93,19 @@ defmodule TemporalEx.ErrorTest do
       assert %Error.WorkflowAlreadyStarted{message: "already started"} = error
     end
 
-    test "NOT_FOUND → WorkflowNotFound" do
-      error = Error.from_rpc_error(%{status: 5, message: "not found"}, context: :workflow)
-      assert %Error.WorkflowNotFound{message: "not found"} = error
+    test "NOT_FOUND → WorkflowNotFound with the IDs asked for" do
+      error =
+        Error.from_rpc_error(%{status: 5, message: "not found"},
+          context: :workflow,
+          workflow_id: "wf-1",
+          run_id: "run-1"
+        )
+
+      assert error == %Error.WorkflowNotFound{
+               workflow_id: "wf-1",
+               run_id: "run-1",
+               message: "not found"
+             }
     end
 
     test "does not misclassify as schedule when workflow id contains 'schedule'" do
@@ -97,14 +125,16 @@ defmodule TemporalEx.ErrorTest do
   end
 
   describe "from_rpc_error/2 — :schedule context" do
+    @opts [context: :schedule, schedule_id: "s-1"]
+
     test "ALREADY_EXISTS → ScheduleAlreadyExists" do
-      error = Error.from_rpc_error(%{status: 6, message: "already exists"}, context: :schedule)
-      assert %Error.ScheduleAlreadyExists{message: "already exists"} = error
+      error = Error.from_rpc_error(%{status: 6, message: "already exists"}, @opts)
+      assert error == %Error.ScheduleAlreadyExists{schedule_id: "s-1", message: "already exists"}
     end
 
     test "NOT_FOUND → ScheduleNotFound" do
-      error = Error.from_rpc_error(%{status: 5, message: "not found"}, context: :schedule)
-      assert %Error.ScheduleNotFound{message: "not found"} = error
+      error = Error.from_rpc_error(%{status: 5, message: "not found"}, @opts)
+      assert error == %Error.ScheduleNotFound{schedule_id: "s-1", message: "not found"}
     end
   end
 
@@ -143,12 +173,26 @@ defmodule TemporalEx.ErrorTest do
           %{
             status: 5,
             message: "not found",
-            details: [detail(@namespace_not_found)]
+            details: [detail(%NamespaceNotFoundFailure{})]
           },
           context: :workflow
         )
 
       assert %Error.NamespaceNotFound{} = error
+    end
+
+    # The server quotes the ID it was asked for.
+    test "a 'namespace' in the workflow ID is not a missing namespace" do
+      message = "workflow not found for ID: sync-namespace-7"
+
+      for details <- [[], [detail(%NotFoundFailure{})]] do
+        error =
+          Error.from_rpc_error(%{status: 5, message: message, details: details},
+            context: :workflow
+          )
+
+        assert %Error.WorkflowNotFound{} = error
+      end
     end
 
     test "context still wins when message does not mention namespace" do
@@ -159,33 +203,6 @@ defmodule TemporalEx.ErrorTest do
         )
 
       assert %Error.WorkflowNotFound{} = error
-    end
-  end
-
-  # ── FAILED_PRECONDITION query fallback (symmetric to NOT_FOUND) ─────
-
-  describe "from_rpc_error/2 — FAILED_PRECONDITION query fallback" do
-    test "message mentioning 'query' still typed as QueryFailed when detail is missing" do
-      error =
-        Error.from_rpc_error(%{status: 9, message: "query failed: no handler registered"})
-
-      assert %Error.QueryFailed{message: "query failed: no handler registered"} = error
-    end
-
-    test "non-query message falls through to RPCError" do
-      error = Error.from_rpc_error(%{status: 9, message: "workflow is not in running state"})
-      assert %Error.RPCError{code: :failed_precondition} = error
-    end
-
-    test "typed QueryFailedFailure detail still wins" do
-      error =
-        Error.from_rpc_error(%{
-          status: 9,
-          message: "something went wrong",
-          details: [detail(@query_failed)]
-        })
-
-      assert %Error.QueryFailed{} = error
     end
   end
 
@@ -202,9 +219,19 @@ defmodule TemporalEx.ErrorTest do
       assert %Error.RPCError{code: :not_found, message: "not found"} = error
     end
 
-    test "FAILED_PRECONDITION without query detail → generic RPCError" do
-      error = Error.from_rpc_error(%{status: 9, message: "precondition not met"})
-      assert %Error.RPCError{code: :failed_precondition, message: "precondition not met"} = error
+    # Temporal's answer to a query on a workflow whose task keeps failing: no
+    # query handler ran, so it is not a QueryFailed.
+    test "FAILED_PRECONDITION → generic RPCError" do
+      message = "Unable to query workflow due to Workflow Task in failed state."
+      error = Error.from_rpc_error(%{status: 9, message: message})
+      assert %Error.RPCError{code: :failed_precondition, message: ^message} = error
+    end
+
+    test "an error without a message has an empty one" do
+      for status <- [5, 6, 9, 14] do
+        assert %Error.RPCError{message: ""} =
+                 Error.from_rpc_error(%{status: status, message: nil})
+      end
     end
   end
 
@@ -255,9 +282,12 @@ defmodule TemporalEx.ErrorTest do
       assert %Error.WorkflowAlreadyStarted{} = error
     end
 
-    test "handles {:error, binary} tuples" do
-      error = Error.from_rpc_error({:error, "connection failed"})
-      assert %Error.RPCError{code: :unknown, message: "connection failed"} = error
+    # What Client.rpc/4 returns when it cannot connect.
+    test "keeps a plain message as it is" do
+      for error <- ["connection failed", {:error, "connection failed"}] do
+        assert Error.from_rpc_error(error, context: :workflow) ==
+                 %Error.RPCError{code: :unknown, message: "connection failed"}
+      end
     end
 
     test "handles {:error, term} tuples" do

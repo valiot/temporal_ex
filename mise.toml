@@ -1,0 +1,5 @@
+[tools]
+elixir = "1.20.5-otp-29"
+erlang = "29.2.1"
+# The tests tagged :temporal run against `temporal server start-dev`.
+"aqua:temporalio/cli" = "1.11.0"

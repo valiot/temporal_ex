@@ -3,8 +3,9 @@ defmodule TemporalEx.Test.TcpProxy do
   # A TCP proxy in front of a real server. `blackhole/1` makes every connection
   # open so far go silent in both directions while its sockets stay open —
   # what a client sees when a NAT or load balancer drops a flow without a RST.
-  # Connections accepted afterwards are forwarded normally, so a reconnect
-  # reaches the server.
+  # `drop_replies/1` silences only what the server sends, so requests are still
+  # applied. Connections accepted afterwards are forwarded normally, so a
+  # reconnect reaches the server.
 
   use GenServer
 
@@ -14,7 +15,12 @@ defmodule TemporalEx.Test.TcpProxy do
 
   def port(proxy), do: GenServer.call(proxy, :port)
 
-  def blackhole(proxy), do: GenServer.call(proxy, :blackhole)
+  def blackhole(proxy), do: GenServer.call(proxy, {:silence, :both})
+
+  def drop_replies(proxy), do: GenServer.call(proxy, {:silence, :replies})
+
+  # How many connections the proxy has accepted so far.
+  def connections(proxy), do: GenServer.call(proxy, :connections)
 
   @impl true
   def init(upstream_port) do
@@ -24,19 +30,21 @@ defmodule TemporalEx.Test.TcpProxy do
     {:ok, port} = :inet.port(listen)
     proxy = self()
     spawn_link(fn -> accept_loop(listen, upstream_port, proxy) end)
-    {:ok, %{listen: listen, port: port, pipes: []}}
+    {:ok, %{listen: listen, port: port, pipes: [], connections: 0}}
   end
 
   @impl true
   def handle_call(:port, _from, state), do: {:reply, state.port, state}
 
-  def handle_call(:blackhole, _from, state) do
-    Enum.each(state.pipes, &send(&1, :blackhole))
+  def handle_call(:connections, _from, state), do: {:reply, state.connections, state}
+
+  def handle_call({:silence, direction}, _from, state) do
+    Enum.each(state.pipes, &send(&1, {:silence, direction}))
     {:reply, :ok, %{state | pipes: []}}
   end
 
   def handle_call({:pipe, pid}, _from, state) do
-    {:reply, :ok, %{state | pipes: [pid | state.pipes]}}
+    {:reply, :ok, %{state | pipes: [pid | state.pipes], connections: state.connections + 1}}
   end
 
   defp accept_loop(listen, upstream_port, proxy) do
@@ -58,22 +66,22 @@ defmodule TemporalEx.Test.TcpProxy do
       {:sockets, downstream, upstream} ->
         :ok = :inet.setopts(downstream, active: true)
         :ok = :inet.setopts(upstream, active: true)
-        forward(downstream, upstream, _silent? = false)
+        forward(downstream, upstream, _silenced = nil)
     end
   end
 
-  defp forward(downstream, upstream, silent?) do
+  defp forward(downstream, upstream, silenced) do
     receive do
-      :blackhole ->
-        forward(downstream, upstream, true)
+      {:silence, direction} ->
+        forward(downstream, upstream, direction)
 
       {:tcp, ^downstream, data} ->
-        unless silent?, do: :gen_tcp.send(upstream, data)
-        forward(downstream, upstream, silent?)
+        unless silenced == :both, do: :gen_tcp.send(upstream, data)
+        forward(downstream, upstream, silenced)
 
       {:tcp, ^upstream, data} ->
-        unless silent?, do: :gen_tcp.send(downstream, data)
-        forward(downstream, upstream, silent?)
+        unless silenced, do: :gen_tcp.send(downstream, data)
+        forward(downstream, upstream, silenced)
 
       {:tcp_closed, _socket} ->
         :gen_tcp.close(downstream)

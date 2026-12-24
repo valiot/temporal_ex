@@ -1,11 +1,14 @@
 defmodule TemporalEx.Client.Connection do
   @moduledoc """
-  Pure functions for building gRPC connection options, TLS credentials,
-  and request metadata.
+  Builds gRPC connection options, TLS credentials, and request metadata.
 
-  Ported from `Temporalio.Client` — all side-effect-free except for
-  temporary PEM file writes in `resolve_client_mtls_files/1`.
+  The mTLS certificate and key are passed to `:ssl` as files:
+  `resolve_client_mtls_files/1` writes temporary ones, which
+  `cleanup_temp_pem_files/1` removes.
   """
+
+  # How long grpc waits for a connection unless `:await_timeout` says otherwise.
+  @await_timeout 5_000
 
   # HTTP/2 PING keepalive, so a connection whose peer stopped answering (a
   # half-open TCP flow after a NAT/LB drop) is closed by gun and the client's
@@ -21,7 +24,14 @@ defmodule TemporalEx.Client.Connection do
   # answering pings faster than that with GOAWAY `too_many_pings`, and allows
   # pings without active RPCs (`frontend.keepAlivePermitWithoutStream`, true
   # by default), so 30s stays well clear of both.
-  @http2_keepalive %{keepalive: 30_000, keepalive_tolerance: 1}
+  #
+  # `closing_timeout` is how long RPCs still running on a connection that the
+  # server recycles may take to finish. Temporal's frontend waits 70s for them
+  # (`frontend.keepAliveMaxConnectionAgeGrace`); gun's default of 15s would cut
+  # off a long poll that the server is still going to answer. gun waits as long
+  # when the client disconnects while an RPC is running, and does not ping in the
+  # meantime, so a peer that is gone keeps the socket open for that time.
+  @http2_opts %{keepalive: 30_000, keepalive_tolerance: 1, closing_timeout: 70_000}
 
   @doc """
   Normalizes a server address, auto-prepending `https://` for known
@@ -53,12 +63,14 @@ defmodule TemporalEx.Client.Connection do
 
   Returns `{credential | nil, temp_pem_file_paths}`.
   """
-  @spec build_credential(String.t(), map()) :: {GRPC.Credential.t() | nil, [String.t()]}
+  @spec build_credential(String.t(), map()) :: {struct() | nil, [String.t()]}
   def build_credential(server, config) when is_map(config) do
+    # Before the key is written to disk: this can raise, and a client that fails
+    # to start never cleans up.
+    ca_cert_file = resolve_ca_cert_file(config)
+
     {client_cert_file, client_key_file, temp_pem_files} =
       resolve_client_mtls_files(config)
-
-    ca_cert_file = resolve_ca_cert_file(config)
 
     credential =
       if tls_server?(server) or (client_cert_file && client_key_file) do
@@ -128,36 +140,44 @@ defmodule TemporalEx.Client.Connection do
   def authorization_from_api_key(api_key) when is_binary(api_key), do: "Bearer " <> api_key
 
   @doc """
-  Builds the base gRPC connection options including adapter opts, retry
-  config and HTTP/2 keepalive (overridable through `adapter_opts: [http2_opts: ...]`).
+  Builds the gRPC connection options: TLS credential, connect timeouts and
+  HTTP/2 settings. The caller's `:adapter_opts` win over the defaults, and its
+  `:http2_opts` are merged into them key by key. Its `:await_timeout`, grpc's
+  limit for the whole connect, is also the default for each step of it.
 
   Returns `{connect_opts, temp_pem_file_paths}`.
   """
   @spec grpc_connect_opts(String.t(), map()) :: {keyword(), [String.t()]}
   def grpc_connect_opts(server, config) when is_map(config) do
-    connect_retry =
-      config
-      |> Map.get(:connect_retry, 0)
-      |> parse_non_negative_integer(0)
+    caller_opts = Map.get(config, :adapter_opts, [])
 
     adapter_opts =
-      config
-      |> Map.get(:adapter_opts, [])
-      |> List.wrap()
-      |> Keyword.put_new(:retry, connect_retry)
-      |> Keyword.update(:http2_opts, @http2_keepalive, &Map.merge(@http2_keepalive, Map.new(&1)))
-
-    base_opts = [adapter_opts: adapter_opts]
+      Keyword.get(caller_opts, :await_timeout, @await_timeout)
+      |> default_adapter_opts()
+      |> Keyword.merge(caller_opts)
+      |> Keyword.update(:http2_opts, @http2_opts, &Map.merge(@http2_opts, Map.new(&1)))
 
     {credential, temp_pem_files} = build_credential(server, config)
+    cred_opts = if credential, do: [cred: credential], else: []
 
-    connect_opts =
-      case credential do
-        nil -> base_opts
-        _ -> [cred: credential] ++ base_opts
-      end
+    {cred_opts ++ [adapter_opts: adapter_opts], temp_pem_files}
+  end
 
-    {connect_opts, temp_pem_files}
+  # `retry: 0`, because gun must not reconnect by itself: grpc and
+  # `TemporalEx.Client` already do. Any other value makes gun hold requests on a
+  # closing connection instead of refusing them, and grpc's backoff
+  # (`GRPC.Client.Adapters.Gun.retry_fun/2`) counts down from 100, so a small
+  # number of retries waits about two minutes before the first one.
+  #
+  # gun waits forever by default in each step of a connect, and a gun process
+  # stuck in one outlives the client that gave up on it.
+  defp default_adapter_opts(await_timeout) do
+    [
+      retry: 0,
+      domain_lookup_timeout: await_timeout,
+      connect_timeout: await_timeout,
+      tls_handshake_timeout: await_timeout
+    ]
   end
 
   @doc """
@@ -165,21 +185,20 @@ defmodule TemporalEx.Client.Connection do
   """
   @spec cleanup_temp_pem_files([String.t()]) :: :ok
   def cleanup_temp_pem_files(paths) when is_list(paths) do
-    Enum.each(paths, fn path ->
-      if is_binary(path) and path != "" do
-        _ = File.rm(path)
-      end
-    end)
-
-    :ok
+    Enum.each(paths, &File.rm/1)
   end
 
   @doc """
   Formats a gRPC connection error into a human-readable string.
   """
   @spec format_connect_error(term()) :: String.t()
-  def format_connect_error({:down, {{:badmatch, {:error, {:asn1, _}}}, _stack, _}}) do
-    "Temporal connection error: mTLS client certificate/key is not accepted by Erlang TLS (ASN.1 parse failure). " <>
+  # The decoder's error quotes the bytes it could not read. They can be the
+  # private key, so they must not get into a message.
+  def format_connect_error(
+        {:down, {:shutdown, {:options, {file_option, _path, {:error, {:asn1, _}}}}}}
+      ) do
+    "Temporal connection error: mTLS client certificate/key is not accepted by Erlang TLS " <>
+      "(ASN.1 parse failure in :#{file_option}). " <>
       "Regenerate the Temporal client certificate/key pair or use API key auth."
   end
 
@@ -203,7 +222,7 @@ defmodule TemporalEx.Client.Connection do
         path
 
       _ ->
-        if Code.ensure_loaded?(CAStore), do: CAStore.file_path(), else: nil
+        CAStore.file_path()
     end
   end
 
@@ -229,47 +248,20 @@ defmodule TemporalEx.Client.Connection do
     end
   end
 
-  @max_temp_pem_attempts 8
-
+  # The name is random because it must be unique across BEAM *restarts*: a
+  # container keeps its OS pid and counters start over on each boot, so names
+  # built from those collide with the files a crashed boot left behind.
   defp write_temp_pem_file!(prefix, pem) do
-    do_write_temp_pem_file!(prefix, pem, @max_temp_pem_attempts)
-  end
-
-  defp do_write_temp_pem_file!(_prefix, _pem, 0) do
-    raise "could not allocate a unique temp PEM path after #{@max_temp_pem_attempts} attempts"
-  end
-
-  # The name must be unique across BEAM *restarts*, not just within one
-  # BEAM. The old `#{:os.getpid()}-#{System.unique_integer/1}` scheme was
-  # not: a container's BEAM keeps a stable OS pid and `unique_integer`
-  # restarts from a low value on each boot, so a crash that left PEM files
-  # behind (cleanup only runs on graceful shutdown) made the next boot
-  # regenerate the *same* names, collide on `:eexist`, and — with a
-  # persisted `/tmp` (an emptyDir survives container restarts) — crash-loop
-  # forever. `:crypto.strong_rand_bytes/1` makes each name independent of
-  # pid, counter, and restart; the retry stays as defense-in-depth for the
-  # astronomically unlikely random collision.
-  defp do_write_temp_pem_file!(prefix, pem, attempts) do
-    suffix = :crypto.strong_rand_bytes(16) |> Base.url_encode64(padding: false)
-
+    suffix = Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
     path = Path.join(System.tmp_dir!(), "#{prefix}-#{suffix}.pem")
 
-    case File.open(path, [:write, :exclusive, :binary]) do
-      {:ok, file} ->
-        try do
-          IO.binwrite(file, pem)
-          File.chmod!(path, 0o600)
-          path
-        after
-          File.close(file)
-        end
+    File.open!(path, [:write, :exclusive, :binary], fn file ->
+      # Before the key is in it, not after.
+      File.chmod!(path, 0o600)
+      IO.binwrite(file, pem)
+    end)
 
-      {:error, :eexist} ->
-        do_write_temp_pem_file!(prefix, pem, attempts - 1)
-
-      {:error, reason} ->
-        raise "could not write temp PEM file #{path}: #{inspect(reason)}"
-    end
+    path
   end
 
   defp ensure_file_exists!(path, key_name) do
@@ -279,7 +271,6 @@ defmodule TemporalEx.Client.Connection do
   end
 
   defp put_ssl_opt(opts, _key, nil), do: opts
-  defp put_ssl_opt(opts, _key, ""), do: opts
   defp put_ssl_opt(opts, key, value), do: Keyword.put(opts, key, value)
 
   defp maybe_put(map, _key, nil), do: map
@@ -288,16 +279,4 @@ defmodule TemporalEx.Client.Connection do
 
   defp present?(value) when is_binary(value), do: value != ""
   defp present?(_), do: false
-
-  @doc false
-  def parse_non_negative_integer(value, _default) when is_integer(value) and value >= 0, do: value
-
-  def parse_non_negative_integer(value, default) when is_binary(value) do
-    case Integer.parse(value) do
-      {parsed, ""} when parsed >= 0 -> parsed
-      _ -> default
-    end
-  end
-
-  def parse_non_negative_integer(_value, default), do: default
 end

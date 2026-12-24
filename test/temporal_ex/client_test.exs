@@ -1,8 +1,9 @@
 defmodule TemporalEx.ClientTest do
   use ExUnit.Case
 
-  alias TemporalEx.Client
-  alias TemporalEx.Test.TcpProxy
+  alias GRPC.Transport.Utils
+  alias TemporalEx.{Client, WorkflowHandle}
+  alias TemporalEx.Test.{Live, TcpProxy}
 
   describe "start_link/1" do
     test "starts with default options" do
@@ -42,34 +43,101 @@ defmodule TemporalEx.ClientTest do
       GenServer.stop(pid)
     end
 
-    test "accepts target option" do
-      {:ok, pid} = Client.start_link(target: "custom-host:7233")
-      assert Process.alive?(pid)
+    test "an option given as nil counts as not given" do
+      {:ok, pid} =
+        Client.start_link(
+          target: closed_target(),
+          namespace: nil,
+          identity: nil,
+          data_converter: nil,
+          call_timeout: nil,
+          adapter_opts: nil
+        )
+
+      assert {:error, "Temporal connection error:" <> _} =
+               Client.rpc(pid, :get_system_info, system_info())
+
+      assert Client.namespace(pid) == "default"
+      assert Client.identity(pid) == "temporal_ex@#{node()}"
+      assert Client.data_converter(pid) == TemporalEx.DataConverter.Json
       GenServer.stop(pid)
     end
 
-    test "normalizes Temporal Cloud target" do
-      {:ok, pid} = Client.start_link(target: "my-ns.tmprl.cloud:7233")
-      assert Process.alive?(pid)
+    test "connects to the target with the given TLS files, as a map or a keyword list" do
+      test_pid = self()
+
+      connect_fun = fn server, opts ->
+        send(test_pid, {:connect, server, opts})
+        {:error, :refused}
+      end
+
+      for tls <- [%{ca_cert_file: __ENV__.file}, [ca_cert_file: __ENV__.file]] do
+        {:ok, pid} =
+          Client.start_link(target: "ns.tmprl.cloud:7233", tls: tls, connect_fun: connect_fun)
+
+        {:error, _} = Client.rpc(pid, :get_system_info, system_info())
+
+        assert_receive {:connect, "https://ns.tmprl.cloud:7233", opts}
+        assert opts[:cred].ssl[:cacertfile] == __ENV__.file
+        GenServer.stop(pid)
+      end
+    end
+
+    test "signs each call with the API key and the namespace of that call" do
+      connect_fun = fn _server, _opts -> {:ok, dying_channel([])} end
+      {:ok, pid} = Client.start_link(api_key: "s3cr3t", connect_fun: connect_fun)
+
+      assert {:ok, _channel, metadata} = GenServer.call(pid, {:checkout, "other-ns"})
+      assert metadata == %{"temporal-namespace" => "other-ns", "authorization" => "Bearer s3cr3t"}
       GenServer.stop(pid)
     end
 
-    test "accepts api_key option" do
-      {:ok, pid} = Client.start_link(api_key: "test-api-key")
-      assert Process.alive?(pid)
+    test "keeps the API key out of what crash reports and :sys.get_status print" do
+      {:ok, pid} = Client.start_link(api_key: "s3cr3t")
+      refute inspect(:sys.get_status(pid), limit: :infinity) =~ "s3cr3t"
       GenServer.stop(pid)
     end
+  end
 
-    test "accepts tls config as map" do
-      {:ok, pid} = Client.start_link(tls: %{})
-      assert Process.alive?(pid)
-      GenServer.stop(pid)
+  describe "mTLS key files" do
+    @describetag :tmp_dir
+
+    # The client writes to System.tmp_dir!/0; its own directory shows what stays.
+    setup %{tmp_dir: tmp_dir} do
+      previous = System.get_env("TMPDIR")
+      System.put_env("TMPDIR", tmp_dir)
+
+      on_exit(fn ->
+        if previous, do: System.put_env("TMPDIR", previous), else: System.delete_env("TMPDIR")
+      end)
+
+      %{
+        tls: %{
+          client_cert_pem_b64: "-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----",
+          client_key_pem_b64: "-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----"
+        }
+      }
     end
 
-    test "accepts tls config as keyword list" do
-      {:ok, pid} = Client.start_link(tls: [])
-      assert Process.alive?(pid)
+    test "are removed when the client stops", %{tmp_dir: tmp_dir, tls: tls} do
+      {:ok, pid} = Client.start_link(tls: tls)
+      assert [_cert, _key] = File.ls!(tmp_dir)
+
       GenServer.stop(pid)
+      assert File.ls!(tmp_dir) == []
+    end
+
+    @tag :capture_log
+    test "are not left behind by a client that fails to start", %{tmp_dir: tmp_dir, tls: tls} do
+      Process.flag(:trap_exit, true)
+
+      assert {:error, {%ArgumentError{}, _stacktrace}} =
+               Client.start_link(tls: Map.put(tls, :ca_cert_file, "/nowhere/ca.pem"))
+
+      assert {:error, {:function_clause, _stacktrace}} =
+               Client.start_link(tls: tls, api_key: :not_a_string)
+
+      assert File.ls!(tmp_dir) == []
     end
   end
 
@@ -85,15 +153,13 @@ defmodule TemporalEx.ClientTest do
       GenServer.stop(pid)
     end
 
-    # Production failure mode on Temporal Cloud: gun reports
-    # `{:error, {:down, :normal}}` mid-RPC → `%GRPC.RPCError{message: ":down: :normal"}`.
-    # Client must not stick on the corpse channel; it invalidates, reconnects,
+    # The client must not stick on a corpse channel; it invalidates, reconnects,
     # and retries the same call once so a single blip is invisible when the
     # server is reachable again.
-    test "retries once after gun dies mid-RPC with :normal" do
+    test "retries once after the connection process dies mid-RPC with :normal" do
       # Unreachable target: first attempt dies on the planted channel, retry
       # re-runs GRPC.Stub.connect and surfaces a connection error — never a
-      # sticky `:down: :normal` on subsequent calls.
+      # sticky `connection_error: :normal` on subsequent calls.
       {:ok, pid} = Client.start_link(target: closed_target())
 
       install_dying_channel!(pid, exit_reason: :normal)
@@ -101,7 +167,7 @@ defmodule TemporalEx.ClientTest do
       request = %Temporal.Api.Workflowservice.V1.GetSystemInfoRequest{}
 
       # Transparent retry: caller sees the reconnect attempt, not the first
-      # `:down: :normal` (target is down so reconnect fails with connect error).
+      # error (target is down so reconnect fails with connect error).
       assert {:error, "Temporal connection error:" <> _} =
                Client.rpc(pid, :get_system_info, request, timeout: 2_000)
 
@@ -133,11 +199,10 @@ defmodule TemporalEx.ClientTest do
       GenServer.stop(pid)
     end
 
-    test "retries once after gun dies mid-RPC with :noproc" do
+    test "retries once when the connection process is already dead" do
       {:ok, pid} = Client.start_link(target: closed_target())
 
-      # Already-dead process: gun.await reports `{:down, :noproc}` (the sticky
-      # corpse case pipex's ConnectionWatchdog was written for).
+      # grpc refuses the RPC before sending it: "no healthy connection available".
       install_dead_channel!(pid)
 
       request = %Temporal.Api.Workflowservice.V1.GetSystemInfoRequest{}
@@ -178,6 +243,90 @@ defmodule TemporalEx.ClientTest do
 
       # checkout #1 (dying) + reconnect after invalidate = 2 connect attempts
       assert Agent.get(attempts, & &1) == 2
+
+      GenServer.stop(pid)
+    end
+
+    test "returns the second transport death instead of retrying again" do
+      {:ok, attempts} = Agent.start_link(fn -> 0 end)
+
+      connect_fun = fn _server, _opts ->
+        Agent.update(attempts, &(&1 + 1))
+        {:ok, dying_channel(exit_reason: :normal)}
+      end
+
+      {:ok, pid} = Client.start_link(connect_fun: connect_fun)
+
+      assert {:error, %GRPC.RPCError{message: "connection_error: :normal"}} =
+               Client.rpc(pid, :get_system_info, system_info(), timeout: 2_000)
+
+      assert Agent.get(attempts, & &1) == 2
+
+      GenServer.stop(pid)
+    end
+
+    test "the retry gets what is left of the timeout, not all of it again" do
+      test_pid = self()
+
+      connect_fun = fn _server, _opts ->
+        {:ok, dying_channel(lifetime: 300, report_to: test_pid)}
+      end
+
+      {:ok, pid} = Client.start_link(connect_fun: connect_fun)
+
+      {:error, _} = Client.rpc(pid, :get_system_info, system_info(), timeout: 2_000)
+
+      assert_received {:request, first_headers}
+      assert_received {:request, second_headers}
+      assert grpc_timeout(first_headers) in 1_900..2_000
+      assert grpc_timeout(second_headers) in 1_000..1_700
+
+      GenServer.stop(pid)
+    end
+
+    test "is not retried when its timeout has run out" do
+      test_pid = self()
+
+      connect_fun = fn _server, _opts ->
+        {:ok, dying_channel(lifetime: 300, report_to: test_pid)}
+      end
+
+      {:ok, pid} = Client.start_link(connect_fun: connect_fun)
+
+      assert {:error, %GRPC.RPCError{message: "connection_error: :normal"}} =
+               Client.rpc(pid, :get_system_info, system_info(), timeout: 200)
+
+      assert_received {:request, _headers}
+      refute_received {:request, _headers}
+
+      GenServer.stop(pid)
+    end
+
+    test "a caller reporting an old channel does not drop the one that replaced it" do
+      {:ok, pid} = Client.start_link(target: closed_target())
+      install_dying_channel!(pid, [])
+      current = :sys.get_state(pid).channel
+
+      GenServer.cast(pid, {:invalidate, dying_channel([])})
+      assert :sys.get_state(pid).channel == current
+
+      GenServer.cast(pid, {:invalidate, current})
+      assert :sys.get_state(pid).channel == nil
+
+      GenServer.stop(pid)
+    end
+
+    # The client connects inside the caller's checkout, and by default both wait 5s.
+    test "a connect that outlasts the caller's timeout is an error, not an exit" do
+      connect_fun = fn _server, _opts ->
+        Process.sleep(500)
+        {:error, :unreachable}
+      end
+
+      {:ok, pid} = Client.start_link(connect_fun: connect_fun)
+
+      assert {:error, "Temporal connection error: :timeout"} =
+               Client.rpc(pid, :get_system_info, system_info(), timeout: 100)
 
       GenServer.stop(pid)
     end
@@ -248,11 +397,11 @@ defmodule TemporalEx.ClientTest do
       GenServer.stop(pid)
     end
 
-    test "reads via pid stay lock-free for a name-registered client blocked in connect" do
+    test "reads stay lock-free however a client blocked in connect is referred to" do
       # start_link returns a pid even when a name is registered, and the docs are
-      # pid-first — so a caller may hold the pid of a named client. That pid must
-      # still resolve to the name-keyed cache (via Process.info), not fall back to
-      # the GenServer, or it would time out behind a blocking connect.
+      # pid-first — so a caller may hold the pid of a named client. Every kind of
+      # reference must reach the cache, not fall back to the GenServer, or it
+      # would time out behind a blocking connect.
       test_pid = self()
 
       slow_connect = fn _server, _opts ->
@@ -261,30 +410,21 @@ defmodule TemporalEx.ClientTest do
         {:error, :simulated_unreachable}
       end
 
-      {:ok, pid} =
-        Client.start_link(
-          name: :meta_named_blocked_client,
-          target: closed_target(),
-          namespace: "named-ns",
-          connect_fun: slow_connect
-        )
+      for name <- [:meta_named_blocked_client, {:global, :meta_global_blocked_client}] do
+        {:ok, pid} =
+          Client.start_link(name: name, namespace: "named-ns", connect_fun: slow_connect)
 
-      request = %Temporal.Api.Workflowservice.V1.GetSystemInfoRequest{}
+        spawn(fn -> Client.rpc(name, :get_system_info, system_info(), timeout: 3_000) end)
+        assert_receive :connecting, 1_000
 
-      # Block the GenServer in connect via the registered name.
-      _ =
-        spawn(fn ->
-          Client.rpc(:meta_named_blocked_client, :get_system_info, request, timeout: 3_000)
-        end)
+        for client <- [name, pid] do
+          {us, namespace} = :timer.tc(fn -> Client.namespace(client) end)
+          assert {client, namespace} == {client, "named-ns"}
+          assert us < 100_000
+        end
 
-      assert_receive :connecting, 1_000
-
-      # Read by the PID (not the name) while the mailbox is pinned.
-      {ns_us, namespace} = :timer.tc(fn -> Client.namespace(pid) end)
-      assert namespace == "named-ns"
-      assert ns_us < 100_000
-
-      GenServer.stop(pid)
+        GenServer.stop(pid)
+      end
     end
   end
 
@@ -330,15 +470,7 @@ defmodule TemporalEx.ClientTest do
     # The transient transport failures do_rpc/6 reconnects + retries once (see
     # the retry-path tests above). Everything else is a real error the caller
     # must handle — never silently retried.
-    test "classifies gun death and connection errors as transport-dead" do
-      assert Client.transport_dead_error?({:error, %GRPC.RPCError{message: ":down: :normal"}})
-      assert Client.transport_dead_error?({:error, %GRPC.RPCError{message: ":down: :noproc"}})
-
-      assert Client.transport_dead_error?(
-               {:error, %GRPC.RPCError{message: ":connection_error: :closed"}}
-             )
-
-      # grpc 1.0.6 drops the leading colon.
+    test "classifies connection errors as transport-dead" do
       assert Client.transport_dead_error?(
                {:error, %GRPC.RPCError{message: "connection_error: :closed"}}
              )
@@ -354,22 +486,6 @@ defmodule TemporalEx.ClientTest do
     # retry rather than surface to the caller as `code: 13`.
     test "retries a refused / GOAWAY stream (guaranteed not processed)" do
       assert Client.transport_dead_error?(
-               {:error, %GRPC.RPCError{message: ":stream_error: :closing"}}
-             )
-
-      assert Client.transport_dead_error?(
-               {:error,
-                %GRPC.RPCError{
-                  message:
-                    ~s(:stream_error: {:goaway, :no_error, "The connection is going away."})
-                }}
-             )
-    end
-
-    # elixir-grpc/grpc#586 drops the leading colon from the gun adapter's tags;
-    # the refused-stream retry must survive that rename.
-    test "retries a refused stream in the colon-less spelling too" do
-      assert Client.transport_dead_error?(
                {:error, %GRPC.RPCError{message: "stream_error: :closing"}}
              )
 
@@ -379,25 +495,21 @@ defmodule TemporalEx.ClientTest do
                   message: ~s(stream_error: {:goaway, :no_error, "The connection is going away."})
                 }}
              )
-
-      refute Client.transport_dead_error?(
-               {:error, %GRPC.RPCError{message: "stream_error: :closed"}}
-             )
     end
 
     # A server-sent RST (`:cancel`) or a mid-flight `:closed` may have been
-    # processed before the reset — NOT retried, so a non-idempotent RPC (signal
-    # / update) can't double-apply; the caller sees `code: 13` and decides.
+    # processed before the reset — NOT retried; the caller sees `code: 13` and
+    # decides.
     test "does not retry a server RST or mid-flight close (server outcome unknown)" do
       refute Client.transport_dead_error?(
                {:error,
                 %GRPC.RPCError{
-                  message: ~s(:stream_error: {:stream_error, :cancel, "Stream reset by server."})
+                  message: ~s(stream_error: {:stream_error, :cancel, "Stream reset by server."})
                 }}
              )
 
       refute Client.transport_dead_error?(
-               {:error, %GRPC.RPCError{message: ":stream_error: :closed"}}
+               {:error, %GRPC.RPCError{message: "stream_error: :closed"}}
              )
     end
 
@@ -499,6 +611,50 @@ defmodule TemporalEx.ClientTest do
     end
   end
 
+  # A connection recycle can lose the reply to a request that Temporal applied.
+  # The client then sends the request again on a new connection.
+  describe "an RPC whose reply is lost" do
+    @describetag :temporal
+
+    setup do
+      {:ok, proxy} = start_supervised({TcpProxy, 7233})
+
+      # Short, but not so short that a busy machine misses a ping.
+      {:ok, client} =
+        Client.start_link(
+          target: "127.0.0.1:#{TcpProxy.port(proxy)}",
+          adapter_opts: [http2_opts: %{keepalive: 500}]
+        )
+
+      assert {:ok, _} = Client.rpc(client, :get_system_info, system_info())
+      :ok = TcpProxy.drop_replies(proxy)
+      %{proxy: proxy, client: client}
+    end
+
+    test "is a signal recorded once", %{proxy: proxy, client: client} do
+      handle = Live.start_workflow(Live.connect(), Live.unique("queue"))
+
+      assert :ok = WorkflowHandle.signal(%{handle | client: client}, "s", [1])
+
+      assert TcpProxy.connections(proxy) == 2
+      handle = %{handle | client: Live.connect()}
+      assert [_] = Live.events(handle, :EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED)
+    end
+
+    # pipex passes `request_id: ""` when it has none.
+    test "is a workflow started, not one that was already there", %{proxy: proxy, client: client} do
+      assert {:ok, %WorkflowHandle{}} =
+               TemporalEx.start_workflow(client, "Wf", [],
+                 id: Live.unique("workflow"),
+                 task_queue: Live.unique("queue"),
+                 run_timeout: 60,
+                 request_id: ""
+               )
+
+      assert TcpProxy.connections(proxy) == 2
+    end
+  end
+
   describe "stopping the client" do
     @describetag :temporal
 
@@ -583,7 +739,7 @@ defmodule TemporalEx.ClientTest do
       {:ok, client} =
         Client.start_link(
           target: "127.0.0.1:#{TcpProxy.port(proxy)}",
-          adapter_opts: [http2_opts: %{keepalive: 200}]
+          adapter_opts: [http2_opts: %{keepalive: 500}]
         )
 
       %{proxy: proxy, client: client}
@@ -596,12 +752,10 @@ defmodule TemporalEx.ClientTest do
       ref = Process.monitor(conn_pid)
 
       :ok = TcpProxy.blackhole(proxy)
-      started = System.monotonic_time(:millisecond)
 
-      # Unanswered at the next 200ms tick: closed within ~2 intervals, where
+      # Unanswered at the next 500ms tick: closed within ~2 intervals, where
       # without keepalive only the OS would notice (~15 minutes).
-      assert_receive {:DOWN, ^ref, :process, ^conn_pid, _reason}, 2_000
-      assert System.monotonic_time(:millisecond) - started < 1_000
+      assert_receive {:DOWN, ^ref, :process, ^conn_pid, _reason}, 5_000
 
       assert {:ok, _} = Client.rpc(client, :get_system_info, system_info())
     end
@@ -654,8 +808,8 @@ defmodule TemporalEx.ClientTest do
 
   # Real grpc >= 1.0 path: the adapter `GenServer.call`s the channel's
   # connection process (`conn_pid`). When that process stops instead of
-  # replying, the call exits and `invoke_rpc/4` turns it into the
-  # `:down: #{inspect(reason)}` error the retry path knows.
+  # replying, the call exits. grpc 1.1 turns that into a `connection_error`
+  # itself; with 1.0.x `invoke_rpc/4` does.
 
   defp install_dying_channel!(client, opts) do
     put_channel!(client, dying_conn_pid(opts))
@@ -679,16 +833,25 @@ defmodule TemporalEx.ClientTest do
   defp dying_conn_pid(opts) do
     reason = Keyword.get(opts, :exit_reason, :normal)
     holder = Keyword.get(opts, :hold_until_released_by)
+    listener = Keyword.get(opts, :report_to)
 
     spawn(fn ->
       receive do
         # grpc >= 1.0 reaches the connection process with a `GenServer.call`,
         # which monitors it before sending, so exiting at once reports `reason`.
-        {:"$gen_call", _from, _request} ->
+        # The request is `{:request, path, headers, body}`; 1.1 adds a deadline.
+        {:"$gen_call", _from, request} ->
+          if listener, do: send(listener, {:request, elem(request, 2)})
           if holder, do: hold_until_released(holder)
+          Process.sleep(Keyword.get(opts, :lifetime, 0))
           exit(reason)
       end
     end)
+  end
+
+  defp grpc_timeout(headers) do
+    {_, timeout} = List.keyfind(headers, "grpc-timeout", 0)
+    Utils.decode_timeout(timeout)
   end
 
   defp hold_until_released(holder) do

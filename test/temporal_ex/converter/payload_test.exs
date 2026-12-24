@@ -55,6 +55,22 @@ defmodule TemporalEx.Converter.PayloadTest do
     end
   end
 
+  describe "safe_decode/2" do
+    test "decodes like decode/2" do
+      payloads = Payload.encode([%{name: "test"}, 1], Json)
+      assert Payload.safe_decode(payloads, Json) == {:ok, [%{"name" => "test"}, 1]}
+      assert Payload.safe_decode(nil, Json) == {:ok, []}
+    end
+
+    test "returns the converter's error instead of raising" do
+      bad = %Temporal.Api.Common.V1.Payload{metadata: %{}, data: "not json"}
+      payloads = Payload.encode([1], Json)
+      payloads = %{payloads | payloads: payloads.payloads ++ [bad]}
+
+      assert {:error, {:decode_failed, _}} = Payload.safe_decode(payloads, Json)
+    end
+  end
+
   describe "decode_single/2" do
     test "decodes a single Payload" do
       payload = %Temporal.Api.Common.V1.Payload{

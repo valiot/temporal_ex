@@ -1,45 +1,254 @@
 defmodule TemporalEx.WorkflowHandleTest do
   use ExUnit.Case, async: true
 
-  alias TemporalEx.WorkflowHandle
+  import TemporalEx.Test.Live
 
-  describe "struct" do
-    test "creates a handle with required fields" do
-      handle = %WorkflowHandle{
-        client: self(),
-        workflow_id: "wf-123"
-      }
+  alias TemporalEx.{Error, WorkflowHandle}
+  alias TemporalEx.Test.Worker
 
-      assert handle.client == self()
-      assert handle.workflow_id == "wf-123"
-      assert handle.run_id == nil
-      assert handle.namespace == nil
+  @moduletag :temporal
+
+  setup do
+    %{client: connect(), queue: unique("queue")}
+  end
+
+  describe "signal/4" do
+    test "delivers the arguments and the identity", %{client: client, queue: queue} do
+      handle = start_workflow(client, queue)
+
+      assert :ok = WorkflowHandle.signal(handle, "greet", ["hi", 2], identity: "me")
+
+      assert [signal] = events(handle, :EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED)
+      assert signal.signal_name == "greet"
+      assert signal.identity == "me"
+      assert Enum.map(signal.input.payloads, & &1.data) == [~s("hi"), "2"]
+    end
+  end
+
+  describe "query/4" do
+    setup %{client: client, queue: queue} do
+      handle = start_workflow(client, queue)
+      :ok = Worker.keep_running(client, queue)
+      %{handle: handle}
     end
 
-    test "creates a handle with all fields" do
-      handle = %WorkflowHandle{
-        client: self(),
-        workflow_id: "wf-123",
-        run_id: "run-456",
-        namespace: "my-ns",
-        first_execution_run_id: "first-run"
-      }
+    test "returns the answer as a list", %{client: client, queue: queue, handle: handle} do
+      worker =
+        Task.async(fn -> Worker.answer_query(client, queue, {:ok, [{"json/plain", "7"}]}) end)
 
-      assert handle.run_id == "run-456"
-      assert handle.namespace == "my-ns"
-      assert handle.first_execution_run_id == "first-run"
+      assert {:ok, [7]} = WorkflowHandle.query(handle, "state")
+      Task.await(worker)
     end
 
-    test "requires client field" do
-      assert_raise ArgumentError, fn ->
-        struct!(WorkflowHandle, workflow_id: "wf-123")
+    test "a failing handler gives QueryFailed", %{client: client, queue: queue, handle: handle} do
+      worker = Task.async(fn -> Worker.answer_query(client, queue, {:error, "no such query"}) end)
+
+      assert {:error, %Error.QueryFailed{message: "no such query"}} =
+               WorkflowHandle.query(handle, "state")
+
+      Task.await(worker)
+    end
+
+    test "an answer it cannot decode gives the converter's error",
+         %{client: client, queue: queue, handle: handle} do
+      answer = {:ok, [{"binary/encrypted", <<1, 2, 3>>}]}
+      worker = Task.async(fn -> Worker.answer_query(client, queue, answer) end)
+
+      assert {:error, {:decode_failed, _}} = WorkflowHandle.query(handle, "state")
+      Task.await(worker)
+    end
+
+    test "a query refused by :reject_condition gives QueryRejected", %{handle: handle} do
+      :ok = WorkflowHandle.terminate(handle)
+
+      assert {:error, %Error.QueryRejected{status: :WORKFLOW_EXECUTION_STATUS_TERMINATED}} =
+               WorkflowHandle.query(handle, "state", [], reject_condition: :not_open)
+    end
+  end
+
+  describe "cancel/2, terminate/2 and delete/2" do
+    test "cancel records the request", %{client: client, queue: queue} do
+      handle = start_workflow(client, queue)
+
+      assert :ok = WorkflowHandle.cancel(handle, identity: "me")
+
+      assert [%{identity: "me"}] =
+               events(handle, :EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED)
+    end
+
+    test "terminate records its reason, details and identity", %{client: client, queue: queue} do
+      handle = start_workflow(client, queue)
+
+      assert :ok =
+               WorkflowHandle.terminate(handle, reason: "why", details: %{a: 1}, identity: "me")
+
+      assert [event] = events(handle, :EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED)
+      assert %{reason: "why", identity: "me"} = event
+      assert [%{data: ~s({"a":1})}] = event.details.payloads
+    end
+
+    test "terminate reaches the current run of a chain by its first run",
+         %{client: client, queue: queue} do
+      first = start_workflow(client, queue)
+      :ok = Worker.continue_as_new(client, queue)
+      assert {:error, %Error.WorkflowNotFound{}} = WorkflowHandle.terminate(first)
+
+      chain = %{first | run_id: nil, first_execution_run_id: first.run_id}
+      assert :ok = WorkflowHandle.terminate(chain)
+      assert {:error, :workflow_terminated} = WorkflowHandle.result(first)
+    end
+
+    test "a closed workflow is WorkflowNotFound to a signal", %{client: client, queue: queue} do
+      handle = start_workflow(client, queue)
+      :ok = WorkflowHandle.terminate(handle)
+
+      assert {:error, %Error.WorkflowNotFound{} = error} = WorkflowHandle.signal(handle, "s")
+      assert error.workflow_id == handle.workflow_id
+      assert error.run_id == handle.run_id
+    end
+
+    test "delete removes a running workflow", %{client: client, queue: queue} do
+      handle = start_workflow(client, queue)
+
+      assert :ok = WorkflowHandle.delete(handle)
+
+      assert eventually(fn ->
+               match?({:error, %Error.WorkflowNotFound{}}, WorkflowHandle.describe(handle))
+             end)
+    end
+  end
+
+  # The server puts the ID in the message, and "Namespace … is not found" is how
+  # it reports a missing namespace.
+  test "an unknown workflow is WorkflowNotFound even with 'namespace' in its ID",
+       %{client: client} do
+    id = unique("sync namespace")
+
+    assert {:error, %Error.WorkflowNotFound{workflow_id: ^id}} =
+             client |> TemporalEx.get_workflow_handle(id) |> WorkflowHandle.describe()
+  end
+
+  describe "get_history/2" do
+    test "pages forwards and backwards", %{client: client, queue: queue} do
+      handle = start_workflow(client, queue)
+      for n <- 1..3, do: :ok = WorkflowHandle.signal(handle, "s", [n])
+
+      forwards = all_event_ids(handle, page_size: 2)
+      assert forwards == Enum.sort(forwards)
+      assert length(forwards) >= 5
+
+      assert all_event_ids(handle, page_size: 2, reverse: true) == Enum.reverse(forwards)
+    end
+  end
+
+  describe "reset/2" do
+    test "needs only the event to reset to", %{client: client, queue: queue} do
+      handle = start_workflow(client, queue)
+      :ok = Worker.keep_running(client, queue)
+      [_] = events(handle, :EVENT_TYPE_WORKFLOW_TASK_COMPLETED)
+
+      assert {:ok, run_id} = WorkflowHandle.reset(handle, workflow_task_finish_event_id: 4)
+      assert run_id != handle.run_id
+
+      :ok = WorkflowHandle.terminate(%{handle | run_id: run_id})
+    end
+  end
+
+  describe "result/2" do
+    test "decodes what each SDK returns", %{client: client, queue: queue} do
+      for {payloads, result} <- [
+            {[{"json/plain", ~s({"a":1})}], [%{"a" => 1}]},
+            {[{"json/plain", "1"}, {"json/plain", "2"}], [1, 2]},
+            # A Python workflow that returns None, and one that returns bytes.
+            {[{"binary/null", ""}], [nil]},
+            {[{"binary/plain", "123"}], ["123"]},
+            {[], []}
+          ] do
+        handle = start_workflow(client, queue)
+        :ok = Worker.complete(client, queue, payloads)
+
+        assert {payloads, WorkflowHandle.result(handle)} == {payloads, {:ok, result}}
       end
     end
 
-    test "requires workflow_id field" do
-      assert_raise ArgumentError, fn ->
-        struct!(WorkflowHandle, client: self())
+    test "returns the converter's error for a payload it cannot decode",
+         %{client: client, queue: queue} do
+      handle = start_workflow(client, queue)
+      :ok = Worker.complete(client, queue, [{"binary/encrypted", <<1, 2, 3>>}])
+
+      assert {:error, {:decode_failed, _}} = WorkflowHandle.result(handle)
+    end
+
+    test "tells how a workflow ended", %{client: client, queue: queue} do
+      failed = start_workflow(client, queue)
+      :ok = Worker.fail(client, queue, "boom")
+      assert {:error, {:workflow_failed, %{message: "boom"}}} = WorkflowHandle.result(failed)
+
+      canceled = start_workflow(client, queue)
+      :ok = WorkflowHandle.cancel(canceled)
+      :ok = Worker.cancel(client, queue)
+      assert {:error, :workflow_canceled} = WorkflowHandle.result(canceled)
+
+      terminated = start_workflow(client, queue)
+      :ok = WorkflowHandle.terminate(terminated)
+      assert {:error, :workflow_terminated} = WorkflowHandle.result(terminated)
+
+      timed_out = start_workflow(client, queue, run_timeout: 1)
+      assert {:error, :workflow_timed_out} = WorkflowHandle.result(timed_out)
+    end
+
+    test "follows a workflow that continues as new", %{client: client, queue: queue} do
+      handle = start_workflow(client, queue)
+      :ok = Worker.continue_as_new(client, queue)
+      :ok = Worker.complete(client, queue, [{"json/plain", "42"}])
+
+      assert {:ok, [42]} = WorkflowHandle.result(handle)
+
+      assert {:error, {:continued_as_new, run_id}} =
+               WorkflowHandle.result(handle, follow_runs: false)
+
+      assert {:ok, [42]} = WorkflowHandle.result(%{handle | run_id: run_id}, follow_runs: false)
+    end
+
+    test "waits for the last attempt of a workflow with a retry policy",
+         %{client: client, queue: queue} do
+      handle =
+        start_workflow(client, queue, retry_policy: [initial_interval: 0.1, maximum_attempts: 2])
+
+      :ok = Worker.fail(client, queue, "first attempt")
+      :ok = Worker.complete(client, queue, [{"json/plain", ~s("second attempt")}])
+
+      assert {:ok, ["second attempt"]} = WorkflowHandle.result(handle)
+    end
+
+    # Not a second earlier, which is when the server ends a long poll.
+    test "waits until the timeout runs out", %{client: client, queue: queue} do
+      handle = start_workflow(client, queue)
+
+      for timeout <- [300, 1_200] do
+        {elapsed_us, result} =
+          :timer.tc(fn -> WorkflowHandle.result(handle, timeout: timeout) end)
+
+        assert result == {:error, :no_close_event}
+        assert div(elapsed_us, 1_000) in timeout..(timeout + 900)
       end
     end
+
+    test "with a timeout of 0 looks without waiting", %{client: client, queue: queue} do
+      handle = start_workflow(client, queue)
+      assert {:error, :no_close_event} = WorkflowHandle.result(handle, timeout: 0)
+
+      :ok = Worker.complete(client, queue, [{"json/plain", "1"}])
+      assert {:ok, [1]} = WorkflowHandle.result(handle, timeout: 0)
+    end
+  end
+
+  defp all_event_ids(handle, opts, token \\ "") do
+    {:ok, page} = WorkflowHandle.get_history(handle, [next_page_token: token] ++ opts)
+    ids = Enum.map(page.history.events, & &1.event_id)
+
+    if page.next_page_token == "",
+      do: ids,
+      else: ids ++ all_event_ids(handle, opts, page.next_page_token)
   end
 end

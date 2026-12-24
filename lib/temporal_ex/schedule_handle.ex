@@ -6,6 +6,9 @@ defmodule TemporalEx.ScheduleHandle do
   callers never need to pass the client or IDs again after obtaining
   a handle from `TemporalEx.create_schedule/3` or
   `TemporalEx.get_schedule_handle/2`.
+
+  Every function takes `:timeout`, the RPC timeout in ms (default: the client's
+  `:call_timeout`).
   """
 
   alias TemporalEx.Client
@@ -36,28 +39,36 @@ defmodule TemporalEx.ScheduleHandle do
       schedule_id: handle.schedule_id
     }
 
-    case Client.rpc(handle.client, :describe_schedule, request, rpc_opts(handle, opts)) do
-      {:ok, response} -> {:ok, response}
-      {:error, err} -> {:error, Error.from_rpc_error(err, context: :schedule)}
-    end
+    rpc(handle, :describe_schedule, request, opts)
   end
 
   @doc """
-  Updates the schedule with a new definition.
+  Replaces the schedule's definition.
+
+  The new definition takes the place of the old one as a whole. What
+  `:schedule` leaves out goes back to its default: without `:state` a paused
+  schedule starts running again and loses its notes, and without `:policies` its
+  overlap policy becomes `:skip`. To change one part, send the others again as
+  `describe/2` shows them.
 
   ## Options
 
-    * `:schedule` — Schedule definition keyword list (same format as `TemporalEx.create_schedule/3`)
-    * `:conflict_token` — Conflict token from a previous describe (for optimistic locking)
-    * `:identity` — Caller identity
-    * `:request_id` — Idempotency key
+    * `:schedule` — Schedule definition keyword list, with the `:spec`,
+      `:action`, `:policies` and `:state` of `TemporalEx.create_schedule/3` (required)
+    * `:conflict_token` — Conflict token from a previous describe (for
+      optimistic locking). Some Temporal servers answer an update with a stale
+      token with `:ok` and drop it, so describe again to know whether it applied
+    * `:identity` — Caller identity (default: the client's)
+    * `:request_id` — Idempotency key (default: generated)
     * `:search_attributes` — Map of search attribute fields. Omit (or pass `nil`)
-      to leave existing attributes untouched. Pass `%{}` to clear all attributes.
+      to leave existing attributes untouched. Pass `%{}` to clear all custom ones.
     * `:memo` — Map of memo fields. Omit (or pass `nil`) to leave existing memo
-      untouched. Pass `%{}` to clear all memo fields.
+      untouched. Pass `%{}` to clear all memo fields. Servers that keep
+      schedules in workflows, the default, refuse an update that has either
+      ("memo updates are not supported on workflow-backed schedules").
   """
   @spec update(t(), keyword()) :: :ok | {:error, Error.t()}
-  def update(%__MODULE__{} = handle, opts \\ []) do
+  def update(%__MODULE__{} = handle, opts) do
     converter = resolve_converter(handle)
 
     request = %Temporal.Api.Workflowservice.V1.UpdateScheduleRequest{
@@ -66,15 +77,12 @@ defmodule TemporalEx.ScheduleHandle do
       schedule: ScheduleConverter.to_schedule(Keyword.fetch!(opts, :schedule), converter),
       conflict_token: Keyword.get(opts, :conflict_token, ""),
       identity: Keyword.get(opts, :identity, ""),
-      request_id: Keyword.get_lazy(opts, :request_id, &Common.request_id/0),
-      search_attributes: update_search_attributes(opts, converter),
-      memo: update_memo(opts, converter)
+      request_id: Keyword.get(opts, :request_id, ""),
+      search_attributes: update_search_attributes(Keyword.get(opts, :search_attributes)),
+      memo: update_memo(Keyword.get(opts, :memo), converter)
     }
 
-    case Client.rpc(handle.client, :update_schedule, request, rpc_opts(handle, opts)) do
-      {:ok, _response} -> :ok
-      {:error, err} -> {:error, Error.from_rpc_error(err, context: :schedule)}
-    end
+    with {:ok, _response} <- rpc(handle, :update_schedule, request, opts), do: :ok
   end
 
   @doc """
@@ -82,12 +90,12 @@ defmodule TemporalEx.ScheduleHandle do
 
   ## Options
 
-    * `:pause` — String note to pause with
-    * `:unpause` — String note to unpause with
+    * `:pause` — String note to pause with. Temporal takes `""` as "do not pause"
+    * `:unpause` — String note to unpause with. Temporal takes `""` as "do not unpause"
     * `:trigger_immediately` — `true` or keyword list with `:overlap_policy`
     * `:backfill` — List of `[start_time: DateTime, end_time: DateTime, overlap_policy: atom]`
-    * `:identity` — Caller identity
-    * `:request_id` — Idempotency key
+    * `:identity` — Caller identity (default: the client's)
+    * `:request_id` — Idempotency key (default: generated)
   """
   @spec patch(t(), keyword()) :: :ok | {:error, Error.t()}
   def patch(%__MODULE__{} = handle, opts \\ []) do
@@ -96,13 +104,10 @@ defmodule TemporalEx.ScheduleHandle do
       schedule_id: handle.schedule_id,
       patch: ScheduleConverter.to_schedule_patch(opts),
       identity: Keyword.get(opts, :identity, ""),
-      request_id: Keyword.get_lazy(opts, :request_id, &Common.request_id/0)
+      request_id: Keyword.get(opts, :request_id, "")
     }
 
-    case Client.rpc(handle.client, :patch_schedule, request, rpc_opts(handle, opts)) do
-      {:ok, _response} -> :ok
-      {:error, err} -> {:error, Error.from_rpc_error(err, context: :schedule)}
-    end
+    with {:ok, _response} <- rpc(handle, :patch_schedule, request, opts), do: :ok
   end
 
   @doc """
@@ -110,7 +115,8 @@ defmodule TemporalEx.ScheduleHandle do
 
   ## Options
 
-    * `:note` — Note to record on the schedule (default `"paused"`).
+    * `:note` — Note to record on the schedule (default `"paused"`, also for
+      `nil` and `""`).
     * Any option accepted by `patch/2` (`:identity`, `:request_id`, `:timeout`).
 
   ## Examples
@@ -121,8 +127,8 @@ defmodule TemporalEx.ScheduleHandle do
   """
   @spec pause(t(), keyword()) :: :ok | {:error, Error.t()}
   def pause(%__MODULE__{} = handle, opts \\ []) when is_list(opts) do
-    {note, rest} = Keyword.pop(opts, :note, "paused")
-    patch(handle, Keyword.put(rest, :pause, note))
+    {note, rest} = Keyword.pop(opts, :note)
+    patch(handle, Keyword.put(rest, :pause, note_or(note, "paused")))
   end
 
   @doc """
@@ -130,7 +136,8 @@ defmodule TemporalEx.ScheduleHandle do
 
   ## Options
 
-    * `:note` — Note to record on the schedule (default `"unpaused"`).
+    * `:note` — Note to record on the schedule (default `"unpaused"`, also for
+      `nil` and `""`).
     * Any option accepted by `patch/2` (`:identity`, `:request_id`, `:timeout`).
 
   ## Examples
@@ -141,8 +148,8 @@ defmodule TemporalEx.ScheduleHandle do
   """
   @spec unpause(t(), keyword()) :: :ok | {:error, Error.t()}
   def unpause(%__MODULE__{} = handle, opts \\ []) when is_list(opts) do
-    {note, rest} = Keyword.pop(opts, :note, "unpaused")
-    patch(handle, Keyword.put(rest, :unpause, note))
+    {note, rest} = Keyword.pop(opts, :note)
+    patch(handle, Keyword.put(rest, :unpause, note_or(note, "unpaused")))
   end
 
   @doc """
@@ -151,6 +158,7 @@ defmodule TemporalEx.ScheduleHandle do
   ## Options
 
     * `:overlap_policy` — Override overlap policy for this trigger
+    * Any option accepted by `patch/2` (`:identity`, `:request_id`, `:timeout`).
   """
   @spec trigger(t(), keyword()) :: :ok | {:error, Error.t()}
   def trigger(%__MODULE__{} = handle, opts \\ []) do
@@ -164,11 +172,11 @@ defmodule TemporalEx.ScheduleHandle do
   end
 
   @doc """
-  Deletes the schedule.
+  Deletes the schedule. Workflows it already started keep running.
 
   ## Options
 
-    * `:identity` — Caller identity
+    * `:identity` — Caller identity (default: the client's)
   """
   @spec delete(t(), keyword()) :: :ok | {:error, Error.t()}
   def delete(%__MODULE__{} = handle, opts \\ []) do
@@ -178,10 +186,7 @@ defmodule TemporalEx.ScheduleHandle do
       identity: Keyword.get(opts, :identity, "")
     }
 
-    case Client.rpc(handle.client, :delete_schedule, request, rpc_opts(handle, opts)) do
-      {:ok, _response} -> :ok
-      {:error, err} -> {:error, Error.from_rpc_error(err, context: :schedule)}
-    end
+    with {:ok, _response} <- rpc(handle, :delete_schedule, request, opts), do: :ok
   end
 
   # ── Private ─────────────────────────────────────────────────────────
@@ -194,39 +199,30 @@ defmodule TemporalEx.ScheduleHandle do
     Client.data_converter(handle.client)
   end
 
-  defp rpc_opts(handle, opts) do
-    namespace = resolve_namespace(handle)
-    base = [namespace: namespace]
+  defp rpc(handle, rpc_name, request, opts) do
+    rpc_opts = [namespace: request.namespace, timeout: Keyword.get(opts, :timeout)]
 
-    if timeout = Keyword.get(opts, :timeout) do
-      Keyword.put(base, :timeout, timeout)
-    else
-      base
+    with {:error, err} <- Client.rpc(handle.client, rpc_name, request, rpc_opts) do
+      {:error, Error.from_rpc_error(err, context: :schedule, schedule_id: handle.schedule_id)}
     end
   end
+
+  # Temporal takes an empty note as "no pause requested" and answers `:ok`.
+  defp note_or(blank, default) when blank in [nil, ""], do: default
+  defp note_or(note, _default), do: note
 
   # Presence-aware encoding for UpdateScheduleRequest. Temporal distinguishes
   # "field not set" (keep existing value) from "field set to empty message"
   # (clear existing value), so we cannot collapse `%{}` to `nil` the way the
   # shared `Common.to_*` helpers do.
 
-  @doc false
-  def update_search_attributes(opts, converter) do
-    case Keyword.fetch(opts, :search_attributes) do
-      :error -> nil
-      {:ok, nil} -> nil
-      {:ok, map} when map == %{} -> %Temporal.Api.Common.V1.SearchAttributes{indexed_fields: %{}}
-      {:ok, map} -> Common.to_search_attributes(map, converter)
-    end
-  end
+  defp update_search_attributes(map) when map == %{},
+    do: %Temporal.Api.Common.V1.SearchAttributes{indexed_fields: %{}}
 
-  @doc false
-  def update_memo(opts, converter) do
-    case Keyword.fetch(opts, :memo) do
-      :error -> nil
-      {:ok, nil} -> nil
-      {:ok, map} when map == %{} -> %Temporal.Api.Common.V1.Memo{fields: %{}}
-      {:ok, map} -> Common.to_memo(map, converter)
-    end
-  end
+  defp update_search_attributes(map), do: Common.to_search_attributes(map)
+
+  defp update_memo(map, _converter) when map == %{},
+    do: %Temporal.Api.Common.V1.Memo{fields: %{}}
+
+  defp update_memo(map, converter), do: Common.to_memo(map, converter)
 end

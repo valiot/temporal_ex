@@ -2,7 +2,7 @@
 
 Ergonomic [Temporal](https://temporal.io) client SDK for Elixir.
 
-Provides a high-level, protobuf-free API for interacting with Temporal workflow services. Work with plain Elixir terms — maps, keyword lists, strings — without constructing protobuf structs.
+Provides a high-level API for interacting with Temporal workflow services. Work with plain Elixir terms — maps, keyword lists, strings — without constructing protobuf structs. Descriptions, histories and listings come back as Temporal's own protobuf structs.
 
 ## Installation
 
@@ -11,7 +11,7 @@ Add `temporal_ex` to your list of dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:temporal_ex, "~> 0.3.1"}
+    {:temporal_ex, "~> 0.3.3"}
   ]
 end
 ```
@@ -34,7 +34,7 @@ end
 # Interact with the workflow
 :ok = TemporalEx.WorkflowHandle.signal(handle, "my-signal", [%{data: 1}])
 {:ok, description} = TemporalEx.WorkflowHandle.describe(handle)
-{:ok, result} = TemporalEx.WorkflowHandle.result(handle)
+{:ok, [result]} = TemporalEx.WorkflowHandle.result(handle)
 ```
 
 ## Supervision Tree
@@ -64,25 +64,26 @@ handle = TemporalEx.get_workflow_handle(:temporal_client, "my-workflow-123")
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `:target` | `"localhost:7233"` | Temporal server address |
+| `:target` | `"localhost:7233"` | Temporal server address as `host:port`; the port is required, and an `https://` prefix turns TLS on |
 | `:namespace` | `"default"` | Default namespace |
 | `:api_key` | `nil` | API key or Bearer token |
 | `:tls` | `%{}` | TLS/mTLS config (see below) |
 | `:name` | `nil` | GenServer registration name |
 | `:call_timeout` | `5000` | Default timeout (ms) of every RPC; a per-call `timeout:` overrides it |
-| `:connect_retry` | `0` | gRPC connection retries |
 | `:adapter_opts` | `[]` | Extra gun adapter options, e.g. `http2_opts` (see keepalive below) |
 | `:data_converter` | `TemporalEx.DataConverter.Json` | Custom data converter module |
-| `:identity` | auto | Client identity string |
+| `:identity` | `"temporal_ex@<node>"` | Name the client signs its requests with, shown in workflow histories |
 
 Every top-level function and handle operation also takes a per-call
-`timeout:` (ms) that overrides `:call_timeout` for that RPC.
+`timeout:` (ms) that overrides `:call_timeout` for that RPC. In
+`WorkflowHandle.result/2` it bounds the whole wait instead (default: 30000).
 
 ### Connection lifecycle and keepalive
 
 Stopping the client (`GenServer.stop/1`, or its supervisor shutting it down or
-restarting it) closes its gRPC connection. The close is graceful: RPCs already
-in flight on it get to finish.
+restarting it) closes its gRPC connection. With grpc 1.1, RPCs still running on
+it are cut off and their callers exit, although the server may have applied them.
+With grpc 1.0 they get to finish.
 
 The client sends an HTTP/2 PING every 30s and closes the connection when a ping
 is still unanswered at the next one, so a connection whose peer went silent
@@ -113,16 +114,29 @@ permit-without-stream on the server, or turn keepalive off with
 `keepalive` is gun's ping interval (ms) and `keepalive_tolerance` (default `1`)
 the number of unanswered pings after which gun closes the connection.
 
-When keepalive closes a connection, RPCs still running on it fail as a
-transport error, and the client retries each one once on a new connection
-with a fresh timeout, as it does for any dropped connection. That only happens
-to RPCs whose timeout outlasts detection (30-60s). A non-idempotent call with
-such a long timeout, like a signal, could then be applied twice; give it a
-`:request_id` so the server deduplicates the retry.
+### Retries
+
+The client sends an RPC again, once, on a new connection and within the same
+timeout, when:
+
+- the connection was gone or closing before the RPC was sent. Temporal recycles
+  every connection about every five minutes, so this is routine
+- the connection died before the reply: keepalive gave up on it, or a recycle
+  lost the reply. The server may have applied the first copy
+
+Every request that starts, signals, cancels or resets a workflow, or changes a
+schedule, carries a `request_id`, so Temporal does not apply it twice. It is
+generated unless you pass `:request_id`. Pass your own when *you* may repeat the
+call. A repeated `terminate` or `delete` has none, and answers "not found" when
+the first copy had succeeded.
+
+When the server closes the TCP connection in the middle of an RPC, the call
+usually returns `%TemporalEx.Error.RPCError{code: 13}` instead. Depending on
+timing it can be retried as well.
 
 ### TLS / mTLS
 
-For Temporal Cloud or self-hosted TLS:
+For Temporal Cloud:
 
 ```elixir
 {TemporalEx.Client,
@@ -141,6 +155,18 @@ For Temporal Cloud or self-hosted TLS:
 example a Kubernetes TLS Secret's `tls.crt`/`tls.key`) or base64-encoded PEM.
 
 Temporal Cloud domains (`.tmprl.cloud`, `.api.temporal.io`) automatically use HTTPS.
+For any other server, TLS is on when the target starts with `https://` or when a
+client certificate and key are given (which an `http://` target does not take).
+`:ca_cert_file` alone does not turn it on:
+
+```elixir
+{TemporalEx.Client,
+  target: "https://temporal.internal:7233",
+  tls: %{ca_cert_file: "/path/to/ca.pem"}
+}
+```
+
+Without TLS everything is sent in clear text, the `:api_key` included.
 
 ## API
 
@@ -163,14 +189,21 @@ handle = TemporalEx.get_workflow_handle(client, "workflow-id", "run-id")
 ```elixir
 {:ok, description} = TemporalEx.WorkflowHandle.describe(handle)
 :ok              = TemporalEx.WorkflowHandle.signal(handle, "signal-name", [args])
-{:ok, result}    = TemporalEx.WorkflowHandle.query(handle, "query-type", [args])
+{:ok, [answer]}  = TemporalEx.WorkflowHandle.query(handle, "query-type", [args])
 :ok              = TemporalEx.WorkflowHandle.cancel(handle)
 :ok              = TemporalEx.WorkflowHandle.terminate(handle, reason: "reason")
 :ok              = TemporalEx.WorkflowHandle.delete(handle)
-{:ok, history}   = TemporalEx.WorkflowHandle.get_history(handle)
-{:ok, result}    = TemporalEx.WorkflowHandle.result(handle)
-{:ok, reset}     = TemporalEx.WorkflowHandle.reset(handle, opts)
+{:ok, page}      = TemporalEx.WorkflowHandle.get_history(handle)
+{:ok, [result]}  = TemporalEx.WorkflowHandle.result(handle)
+{:ok, run_id}    = TemporalEx.WorkflowHandle.reset(handle, workflow_task_finish_event_id: 4)
 ```
+
+`query` and `result` return a list, because a workflow can answer with several
+payloads. One that returns nothing gives `{:ok, []}` from `result`, or
+`{:ok, [nil]}` if its SDK sends an explicit null, as Python's does for `None`.
+
+A handle from `start_workflow` means the run it started. To reach whichever run
+is current, after a continue-as-new for example, get a handle without a run ID.
 
 ### Schedule Operations
 
@@ -204,8 +237,12 @@ handle = TemporalEx.get_schedule_handle(client, "my-schedule")
 :ok              = TemporalEx.ScheduleHandle.unpause(handle, note: "back online")
 :ok              = TemporalEx.ScheduleHandle.trigger(handle)
 :ok              = TemporalEx.ScheduleHandle.update(handle, schedule: [...])
+:ok              = TemporalEx.ScheduleHandle.patch(handle, backfill: [[start_time: from, end_time: to]])
 :ok              = TemporalEx.ScheduleHandle.delete(handle)
 ```
+
+`update` replaces the whole definition: a paused schedule updated without
+`state: [paused: true]` starts running again.
 
 #### Schedule Spec Options
 
@@ -245,27 +282,38 @@ spec: [intervals: [[every: 60]], timezone: "America/Chicago", jitter: 5]
 
 ```elixir
 {:ok, info} = TemporalEx.get_system_info(client)
+
+# Who is polling a task queue, and how much is waiting in it
+{:ok, %{pollers: pollers, stats: stats}} = TemporalEx.describe_task_queue(client, "my-queue")
+{:ok, %{pollers: pollers}} = TemporalEx.describe_task_queue(client, "my-queue", type: :activity)
 ```
 
 ## Error Handling
 
-All errors are returned as typed structs:
+Errors from Temporal are returned as typed structs:
 
 - `TemporalEx.Error.WorkflowAlreadyStarted`
-- `TemporalEx.Error.WorkflowNotFound`
-- `TemporalEx.Error.ScheduleAlreadyExists`
+- `TemporalEx.Error.WorkflowNotFound` (also for a signal or a termination of a closed workflow)
+- `TemporalEx.Error.ScheduleAlreadyExists` (match `WorkflowAlreadyStarted` too: see its docs)
 - `TemporalEx.Error.ScheduleNotFound`
 - `TemporalEx.Error.NamespaceNotFound`
 - `TemporalEx.Error.QueryFailed`
-- `TemporalEx.Error.RPCError` (catch-all)
+- `TemporalEx.Error.QueryRejected`
+- `TemporalEx.Error.RPCError` (catch-all, also for a failure to connect)
 
 ```elixir
 case TemporalEx.start_workflow(client, "MyWorkflow", [], id: "wf-1", task_queue: "q") do
-  {:ok, handle} -> handle
-  {:error, %TemporalEx.Error.WorkflowAlreadyStarted{}} -> # handle duplicate
-  {:error, %TemporalEx.Error.RPCError{message: msg}} -> # handle other errors
+  {:ok, handle} -> {:ok, handle.run_id}
+  {:error, %TemporalEx.Error.WorkflowAlreadyStarted{run_id: run_id}} -> {:ok, run_id}
+  {:error, %TemporalEx.Error.RPCError{message: message}} -> {:error, message}
 end
 ```
+
+`WorkflowHandle.result/2` also returns how a workflow ended, e.g.
+`{:error, {:workflow_failed, failure}}` or `{:error, :workflow_terminated}`. Its
+docs list them all.
+
+A call exits, like any `GenServer.call/2`, when the client is not running.
 
 ## Custom Data Converter
 
@@ -278,8 +326,9 @@ defmodule MyConverter do
   @impl true
   def encoding, do: "my-encoding"
 
+  # The encoding has to be in the metadata: workers choose how to decode by it.
   @impl true
-  def encode(term), do: {:ok, {serialize(term), %{}}}
+  def encode(term), do: {:ok, {serialize(term), %{"encoding" => encoding()}}}
 
   @impl true
   def decode(binary, _metadata), do: {:ok, deserialize(binary)}
@@ -287,6 +336,21 @@ end
 
 {TemporalEx.Client, data_converter: MyConverter, ...}
 ```
+
+Search attributes do not go through the converter: Temporal has to read them, so
+they are always JSON.
+
+## Development
+
+```sh
+mise install
+mise exec -- mix deps.get
+mise exec -- temporal server start-dev --headless  # in another terminal
+mise exec -- mix test
+```
+
+Most of the API is tested against that server. Without one on `localhost:7233`
+those tests are skipped, not failed.
 
 ## License
 

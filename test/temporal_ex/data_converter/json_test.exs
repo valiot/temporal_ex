@@ -57,6 +57,12 @@ defmodule TemporalEx.DataConverter.JsonTest do
       assert {:ok, nil} = Json.decode("null", %{})
     end
 
+    # What the Python, Go, TypeScript and Java SDKs send for None/nil and bytes.
+    test "decodes the null and raw bytes of other SDKs" do
+      assert Json.decode("", %{"encoding" => "binary/null"}) == {:ok, nil}
+      assert Json.decode("123", %{"encoding" => "binary/plain"}) == {:ok, "123"}
+    end
+
     test "returns error for invalid JSON" do
       assert {:error, {:decode_failed, _}} = Json.decode("not valid json", %{})
     end
