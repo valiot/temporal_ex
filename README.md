@@ -16,6 +16,17 @@ def deps do
 end
 ```
 
+With grpc 1.1, add this line to your application as well:
+
+```elixir
+{:gun, "~> 2.9", override: true}
+```
+
+grpc 1.1.0 asks for gun 2.7. With cowlib 2.22 or later, that version crashes when
+the server answers a request whose caller has timed out or died, and every other
+request on the connection fails with it
+([elixir-grpc#660](https://github.com/elixir-grpc/grpc/issues/660)).
+
 ## Quick Start
 
 ```elixir

@@ -21,6 +21,7 @@
 - [Fix] A failure to connect no longer reaches callers with its message wrapped in a second pair of quotes, and a duration such as `1.9999999999` no longer becomes an invalid one.
 - [Improvement] `WorkflowAlreadyStarted`, `WorkflowNotFound`, `ScheduleNotFound` and `NamespaceNotFound` fill in their ID fields, except for a duplicate `create_schedule/3`, and `RPCError` keeps the server's `details` for every status.
 - [Improvement] Options given as `nil` count as not given in `TemporalEx.Client.start_link/1`.
+- [Improvement] The README says which gun to use with grpc 1.1. The one it asks for loses the connection, with every request on it, when a request is answered after its caller timed out or died.
 - [Fix] The `:connect_retry` option is gone, and ignored if given. A small value such as `1` stopped the client from reconnecting for about two minutes after a dropped connection.
 - [Improvement] New `TemporalEx.Client.identity/1` and `TemporalEx.Converter.Payload.safe_decode/2`. `TemporalEx.Converter.Common.to_search_attributes` no longer takes a data converter.
 - [Improvement] Removed `WorkflowHandle.reset/1` and `ScheduleHandle.update/1`, which could only raise, the empty `TemporalEx.Application` and the unused `mox` test dependency.
