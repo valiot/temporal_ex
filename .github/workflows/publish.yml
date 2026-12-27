@@ -1,0 +1,29 @@
+name: Publish to Hex.pm
+
+# Merging a version bump into main releases it: the version in mix.exs is published unless Hex
+# already has it, so any other change to mix.exs publishes nothing.
+on:
+  push:
+    branches: [main]
+    paths:
+      - mix.exs
+      - .github/workflows/publish.yml
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: self-hosted
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+      - run: mix deps.get
+      # A release can only be replaced within an hour, and no other workflow runs the tests.
+      - run: mix test
+      - name: Publish unless Hex already has this version
+        run: |
+          version=$(sed -n 's/^ *version: "\(.*\)",$/\1/p' mix.exs)
+          mix hex.info temporal_ex "$version" || mix hex.publish --yes
+        env:
+          HEX_API_KEY: ${{ secrets.HEXPM_KEY }}

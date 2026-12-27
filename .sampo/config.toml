@@ -1,0 +1,11 @@
+# `sampo release` turns the changesets in .sampo/changesets/ into the next mix.exs version and
+# its CHANGELOG.md entry. Merging that into main publishes it (.github/workflows/publish.yml).
+[changesets]
+# The labels of the hand-written entries: `hex/temporal_ex: patch (Fix)`.
+tags = ["New Feature", "Improvement", "Fix", "Note"]
+
+[changelog]
+# The entries say why in their own words, as the hand-written ones did.
+show_commit_hash = false
+show_acknowledgments = false
+release_date_timezone = "America/Monterrey"
