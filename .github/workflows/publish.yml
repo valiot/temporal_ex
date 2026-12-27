@@ -14,7 +14,9 @@ permissions:
 
 jobs:
   publish:
-    runs-on: self-hosted
+    # GitHub's runners: ours refuse public repositories, since anyone could run code on them
+    # from a fork.
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v5
