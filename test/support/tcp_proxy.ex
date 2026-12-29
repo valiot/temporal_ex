@@ -4,9 +4,10 @@ defmodule TemporalEx.Test.TcpProxy do
   # open so far go silent in both directions while its sockets stay open —
   # what a client sees when a NAT or load balancer drops a flow without a RST.
   # `drop_replies/1` silences only what the server sends, so requests are still
-  # applied. Connections accepted afterwards are forwarded normally, so a
-  # reconnect reaches the server. `delay_replies/2` holds back what the server
-  # sends for a while and then delivers all of it.
+  # applied. `close/2` ends them, with a TCP reset if asked. Connections accepted
+  # afterwards are forwarded normally, so a reconnect reaches the server.
+  # `delay_replies/2` holds back what the server sends for a while and then
+  # delivers all of it.
 
   use GenServer
 
@@ -21,6 +22,8 @@ defmodule TemporalEx.Test.TcpProxy do
   def drop_replies(proxy), do: GenServer.call(proxy, {:silence, :replies})
 
   def delay_replies(proxy, ms), do: GenServer.call(proxy, {:delay_replies, ms})
+
+  def close(proxy, how) when how in [:close, :reset], do: GenServer.call(proxy, {:end, how})
 
   # How many connections the proxy has accepted so far.
   def connections(proxy), do: GenServer.call(proxy, :connections)
@@ -41,13 +44,9 @@ defmodule TemporalEx.Test.TcpProxy do
 
   def handle_call(:connections, _from, state), do: {:reply, state.connections, state}
 
-  def handle_call({:silence, direction}, _from, state) do
-    Enum.each(state.pipes, &send(&1, {:silence, direction}))
-    {:reply, :ok, %{state | pipes: []}}
-  end
-
-  def handle_call({:delay_replies, ms}, _from, state) do
-    Enum.each(state.pipes, &send(&1, {:delay_replies, ms}))
+  def handle_call({action, _} = order, _from, state)
+      when action in [:silence, :delay_replies, :end] do
+    Enum.each(state.pipes, &send(&1, order))
     {:reply, :ok, state}
   end
 
@@ -87,6 +86,11 @@ defmodule TemporalEx.Test.TcpProxy do
       {:delay_replies, ms} ->
         Process.send_after(self(), {:silence, nil}, ms)
         forward(downstream, upstream, :delayed)
+
+      {:end, how} ->
+        if how == :reset, do: :inet.setopts(downstream, linger: {true, 0})
+        :gen_tcp.close(downstream)
+        :gen_tcp.close(upstream)
 
       {:tcp, ^downstream, data} ->
         unless silenced == :both, do: :gen_tcp.send(upstream, data)

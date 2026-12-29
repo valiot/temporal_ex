@@ -11,7 +11,8 @@ defmodule TemporalEx.Error do
   1. **Typed error details** — Temporal emits structured failure messages
      (e.g. `WorkflowExecutionAlreadyStartedFailure`, `NamespaceNotFoundFailure`)
      in the gRPC error's `details` list. When present, they give an
-     unambiguous answer.
+     unambiguous answer, except that a duplicate schedule arrives with the
+     detail of a duplicate workflow.
 
   2. **Caller-supplied `:context`** — each TemporalEx call site knows whether
      it just invoked a workflow or schedule RPC, so it passes
@@ -71,14 +72,7 @@ defmodule TemporalEx.Error do
   end
 
   defmodule ScheduleAlreadyExists do
-    @moduledoc """
-    A schedule with this ID already exists.
-
-    Temporal reports a duplicate schedule with the typed detail of a duplicate
-    workflow, so `TemporalEx.create_schedule/3` answers `WorkflowAlreadyStarted`
-    for it. This one appears only when an intermediary drops the error details.
-    Match both.
-    """
+    @moduledoc "A schedule with this ID already exists."
     defstruct [:schedule_id, :message]
     @type t :: %__MODULE__{schedule_id: String.t() | nil, message: String.t()}
   end
@@ -147,7 +141,8 @@ defmodule TemporalEx.Error do
 
     * `:context` — caller operation kind, one of `:workflow`, `:schedule`, or
       `nil` (default). Used to disambiguate `ALREADY_EXISTS` / `NOT_FOUND`
-      status codes when the gRPC error carries no typed detail.
+      status codes when the gRPC error carries no typed detail. `:schedule`
+      decides `ALREADY_EXISTS` even when it does.
     * `:workflow_id`, `:run_id`, `:schedule_id`, `:namespace` — what the operation
       was about, for the fields of the same name in the error struct.
   """
@@ -173,6 +168,10 @@ defmodule TemporalEx.Error do
     already_started = find_detail(details, WorkflowExecutionAlreadyStartedFailure)
 
     cond do
+      # Before the detail: for a duplicate schedule it is the one of a workflow.
+      opts[:context] == :schedule ->
+        %ScheduleAlreadyExists{schedule_id: opts[:schedule_id], message: message}
+
       already_started != nil ->
         %WorkflowAlreadyStarted{
           workflow_id: opts[:workflow_id],
@@ -182,9 +181,6 @@ defmodule TemporalEx.Error do
 
       opts[:context] == :workflow ->
         %WorkflowAlreadyStarted{workflow_id: opts[:workflow_id], message: message}
-
-      opts[:context] == :schedule ->
-        %ScheduleAlreadyExists{schedule_id: opts[:schedule_id], message: message}
 
       true ->
         rpc_error(6, message, details)

@@ -206,14 +206,7 @@ defmodule TemporalEx do
   defp start(client, rpc_name, request, opts) do
     case Client.rpc(client, rpc_name, request, rpc_opts(request.namespace, opts)) do
       {:ok, response} ->
-        handle = %WorkflowHandle{
-          client: client,
-          workflow_id: request.workflow_id,
-          run_id: response.run_id,
-          namespace: request.namespace
-        }
-
-        {:ok, handle}
+        {:ok, WorkflowHandle.from_start(client, request, response)}
 
       {:error, err} ->
         {:error,

@@ -6,7 +6,7 @@ defmodule TemporalEx.MixProject do
   def project do
     [
       app: :temporal_ex,
-      version: "0.3.3",
+      version: "0.4.0",
       elixir: "~> 1.18",
       start_permanent: Mix.env() == :prod,
       description: "Ergonomic Temporal client SDK for Elixir",

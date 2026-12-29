@@ -9,20 +9,30 @@ defmodule TemporalEx.WorkflowHandle do
 
   ## Which run a handle means
 
-  A handle with a `run_id`, such as the one `TemporalEx.start_workflow/4`
-  returns, means that run only. Once the workflow has continued as new (or was
-  retried, or ran again on its cron schedule), `signal/4` and `terminate/2`
-  answer `TemporalEx.Error.WorkflowNotFound`, `cancel/2` answers `:ok` without
-  reaching the new run, and `query/4` is answered by the old one. Only
-  `result/2` follows the workflow to its last run.
-
-  A handle without a `run_id` means whichever run is current:
+  `TemporalEx.get_workflow_handle/3` without a run ID means whichever run of the
+  workflow is current:
 
       handle = TemporalEx.get_workflow_handle(client, "my-workflow-123")
 
-  `first_execution_run_id` is not filled in by this library. Set it to the run
-  ID of a workflow's first run to make `cancel/2` and `terminate/2` act on the
-  current run of that same workflow, whatever `run_id` says.
+  With a run ID it means that run, and only `result/2` goes on from there. A handle
+  that `TemporalEx.start_workflow/4` or `TemporalEx.signal_with_start/6` returns
+  also knows which workflow its run belongs to. When that workflow goes on in a new
+  run, because it continues as new, is retried, runs again on its cron schedule or
+  is reset:
+
+    * `cancel/2` and `terminate/2` reach the current run. While another workflow
+      with the same ID is running, they answer `TemporalEx.Error.WorkflowNotFound`
+      and leave it alone
+    * `result/2` follows to the last run, but not across a reset
+    * `signal/4`, `query/4`, `describe/2`, `get_history/2` and `delete/2` stay with
+      the run in the handle. A signal answers `WorkflowNotFound` once it is over
+    * `reset/2` starts from that run, and terminates whichever run has the ID, even
+      one of another workflow
+
+  What makes the difference is `first_execution_run_id`, the run ID of the
+  workflow's first run: `cancel/2` and `terminate/2` go by it, and not by
+  `run_id`, on any handle that has it. Temporal before 1.32 does not return it when
+  the call joined a running workflow. Such a handle means one run.
 
   ## Timeouts
 
@@ -50,6 +60,26 @@ defmodule TemporalEx.WorkflowHandle do
           namespace: String.t() | nil,
           first_execution_run_id: String.t() | nil
         }
+
+  # The handle for the answer to a start. Temporal before 1.32 does not return the
+  # first run, but a run that the call started is the first one.
+  @doc false
+  def from_start(client, request, response) do
+    first_execution_run_id =
+      case response do
+        %{first_execution_run_id: "", started: true, run_id: run_id} -> run_id
+        %{first_execution_run_id: ""} -> nil
+        %{first_execution_run_id: run_id} -> run_id
+      end
+
+    %__MODULE__{
+      client: client,
+      workflow_id: request.workflow_id,
+      run_id: response.run_id,
+      first_execution_run_id: first_execution_run_id,
+      namespace: request.namespace
+    }
+  end
 
   @default_result_timeout 30_000
 
@@ -147,7 +177,10 @@ defmodule TemporalEx.WorkflowHandle do
   @doc """
   Requests cancellation of the workflow execution.
 
-  Answers `:ok` for a closed run too, where it has no effect.
+  Answers `:ok` for a closed workflow too, where it has no effect. If its ID was
+  given to another workflow that is running, a handle from
+  `TemporalEx.start_workflow/4` or `TemporalEx.signal_with_start/6` gets
+  `TemporalEx.Error.WorkflowNotFound`.
 
   ## Options
 
@@ -292,7 +325,12 @@ defmodule TemporalEx.WorkflowHandle do
   @doc """
   Resets the workflow execution to a specific point.
 
-  Returns the ID of the new run it creates. The handle still means the old one.
+  Returns the ID of the new run it creates. Whichever run has the workflow ID at
+  that moment is terminated, even one of another workflow.
+
+  `cancel/2` and `terminate/2` on a handle from `TemporalEx.start_workflow/4` or
+  `TemporalEx.signal_with_start/6` then reach the new run. Everything else on the
+  handle still means the old one, `result/2` included.
 
   ## Options
 

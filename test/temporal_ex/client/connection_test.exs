@@ -27,6 +27,11 @@ defmodule TemporalEx.Client.ConnectionTest do
                "http://localhost:7233"
     end
 
+    test "a scheme in upper case is the same scheme" do
+      assert Connection.normalize_server_address("HTTPS://custom:7233") == "https://custom:7233"
+      assert Connection.normalize_server_address("HTTP://custom:7233") == "http://custom:7233"
+    end
+
     test "preserves existing https:// prefix" do
       assert Connection.normalize_server_address("https://custom.host:7233") ==
                "https://custom.host:7233"
@@ -307,6 +312,23 @@ defmodule TemporalEx.Client.ConnectionTest do
       assert opts[:cred].ssl[:certfile] == cert_path
       assert opts[:cred].ssl[:keyfile] == key_path
       Connection.cleanup_temp_pem_files([cert_path, key_path])
+    end
+
+    test "a CA certificate turns TLS on for a target without https" do
+      for path <- [CAStore.file_path(), to_charlist(CAStore.file_path())] do
+        {opts, []} = Connection.grpc_connect_opts("temporal:7233", %{ca_cert_file: path})
+
+        assert opts[:cred].ssl[:verify] == :verify_peer
+        assert opts[:cred].ssl[:cacertfile] == path
+      end
+    end
+
+    test "blank TLS values leave TLS off" do
+      for blank <- [nil, "", "\n"], server <- ["temporal:7233", "http://temporal:7233"] do
+        config = %{client_cert_pem_b64: blank, client_key_pem_b64: blank, ca_cert_file: blank}
+
+        assert {[adapter_opts: _], []} = Connection.grpc_connect_opts(server, config)
+      end
     end
 
     # grpc's backoff would wait two minutes before a first retry, and gun would

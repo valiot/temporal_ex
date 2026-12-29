@@ -87,15 +87,62 @@ defmodule TemporalEx.WorkflowHandleTest do
       assert [%{data: ~s({"a":1})}] = event.details.payloads
     end
 
-    test "terminate reaches the current run of a chain by its first run",
-         %{client: client, queue: queue} do
-      first = start_workflow(client, queue)
+    test "follow a workflow that continued as new", %{client: client, queue: queue} do
+      started = start_workflow(client, queue)
       :ok = Worker.continue_as_new(client, queue)
-      assert {:error, %Error.WorkflowNotFound{}} = WorkflowHandle.terminate(first)
+      current = TemporalEx.get_workflow_handle(client, started.workflow_id)
 
-      chain = %{first | run_id: nil, first_execution_run_id: first.run_id}
-      assert :ok = WorkflowHandle.terminate(chain)
-      assert {:error, :workflow_terminated} = WorkflowHandle.result(first)
+      assert :ok = WorkflowHandle.cancel(started)
+      assert [_] = events(current, :EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED)
+
+      # A signal joins the chain at its second run.
+      {:ok, joined} =
+        TemporalEx.signal_with_start(client, "Wf", [], "s", [],
+          id: started.workflow_id,
+          task_queue: queue
+        )
+
+      assert joined.first_execution_run_id == started.run_id
+      :ok = Worker.continue_as_new(client, queue)
+
+      assert :ok = WorkflowHandle.terminate(joined)
+      assert {:error, :workflow_terminated} = WorkflowHandle.result(started)
+    end
+
+    test "do not reach a later workflow with the same ID", %{client: client, queue: queue} do
+      old = start_workflow(client, queue)
+      :ok = WorkflowHandle.terminate(old)
+      new = start_workflow(client, queue, id: old.workflow_id)
+
+      assert {:error, %Error.WorkflowNotFound{}} = WorkflowHandle.cancel(old)
+      assert {:error, %Error.WorkflowNotFound{}} = WorkflowHandle.terminate(old)
+
+      assert [] = events(new, :EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED)
+      assert :ok = WorkflowHandle.terminate(new)
+    end
+
+    test "reach the new run after a reset", %{client: client, queue: queue} do
+      handle = start_workflow(client, queue)
+      :ok = Worker.keep_running(client, queue)
+      {:ok, run_id} = WorkflowHandle.reset(handle, workflow_task_finish_event_id: 4)
+
+      assert :ok = WorkflowHandle.terminate(handle)
+
+      new_run = TemporalEx.get_workflow_handle(client, handle.workflow_id, run_id)
+      assert {:error, :workflow_terminated} = WorkflowHandle.result(new_run)
+    end
+
+    test "with a run_id alone mean that run", %{client: client, queue: queue} do
+      started = start_workflow(client, queue)
+      :ok = Worker.continue_as_new(client, queue)
+      run = TemporalEx.get_workflow_handle(client, started.workflow_id, started.run_id)
+
+      assert :ok = WorkflowHandle.cancel(run)
+      assert {:error, %Error.WorkflowNotFound{}} = WorkflowHandle.terminate(run)
+
+      current = TemporalEx.get_workflow_handle(client, started.workflow_id)
+      assert [] = events(current, :EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED)
+      :ok = WorkflowHandle.terminate(current)
     end
 
     test "a closed workflow is WorkflowNotFound to a signal", %{client: client, queue: queue} do
@@ -116,6 +163,18 @@ defmodule TemporalEx.WorkflowHandleTest do
                match?({:error, %Error.WorkflowNotFound{}}, WorkflowHandle.describe(handle))
              end)
     end
+  end
+
+  # What Temporal before 1.32 sends, which does not return the first run.
+  test "from_start/3 takes the run it started for the first one" do
+    alias Temporal.Api.Workflowservice.V1.StartWorkflowExecutionResponse, as: Response
+    request = %{workflow_id: "w", namespace: "default"}
+
+    started = %Response{run_id: "r1", started: true}
+    assert WorkflowHandle.from_start(self(), request, started).first_execution_run_id == "r1"
+
+    joined = %Response{run_id: "r2", started: false}
+    assert WorkflowHandle.from_start(self(), request, joined).first_execution_run_id == nil
   end
 
   # The server puts the ID in the message, and "Namespace … is not found" is how
