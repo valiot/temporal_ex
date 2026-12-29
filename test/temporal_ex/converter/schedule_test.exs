@@ -189,7 +189,7 @@ defmodule TemporalEx.Converter.ScheduleTest do
     end
 
     test "partial spec preserves caller's ranges and wildcards the rest" do
-      # Reviewer's example: should fire every 15 minutes, every day.
+      # Fires at 00:00, 00:15, 00:30 and 00:45 every day: the omitted hour is 0.
       # With the previous empty-list behavior this matched nothing.
       result =
         Schedule.to_structured_calendar_spec(minute: [[start: 0, end: 59, step: 15]])

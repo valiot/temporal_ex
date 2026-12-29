@@ -3,6 +3,7 @@ defmodule TemporalEx.Converter.Schedule do
   Helpers for building Temporal Schedule protobuf types from plain Elixir values.
   """
 
+  alias Temporal.Api.Schedule.V1, as: Proto
   alias TemporalEx.Converter.{Common, Payload}
 
   @doc """
@@ -15,6 +16,7 @@ defmodule TemporalEx.Converter.Schedule do
     * `:policies` — Schedule policies (keyword list, see `to_schedule_policies/1`)
     * `:state` — Schedule state (keyword list, see `to_schedule_state/1`)
   """
+  @spec to_schedule(keyword(), module()) :: Proto.Schedule.t()
   def to_schedule(opts, converter) when is_list(opts) do
     %Temporal.Api.Schedule.V1.Schedule{
       spec: to_schedule_spec(Keyword.get(opts, :spec)),
@@ -30,7 +32,7 @@ defmodule TemporalEx.Converter.Schedule do
   ## Options
 
     * `:intervals` — List of interval specs `[every: seconds]` or `[every: seconds, offset: seconds]`
-    * `:calendars` — List of (deprecated string-based) calendar spec keyword lists
+    * `:calendars` — List of string-based calendar spec keyword lists (see `to_calendar_spec/1`)
     * `:structured_calendars` — List of structured calendar spec keyword lists (see `to_structured_calendar_spec/1`)
     * `:exclude_calendars` — List of (deprecated string-based) calendar specs to exclude (blackout windows)
     * `:exclude_structured_calendars` — List of structured calendar specs to exclude
@@ -41,8 +43,20 @@ defmodule TemporalEx.Converter.Schedule do
     * `:timezone` — Timezone name string (e.g., `"America/Chicago"`)
 
   Exclusion fields mark blackout windows: the schedule does **not** fire
-  when the current time matches an excluded calendar.
+  when the current time matches an excluded calendar. Time fields left out of
+  one mean `0`, as in any other calendar, so `[day_of_week: [0]]` excludes only
+  Sunday at 00:00:00. To exclude the whole day, spell the time out:
+
+      exclude_structured_calendars: [
+        [
+          day_of_week: [0],
+          hour: [[start: 0, end: 23]],
+          minute: [[start: 0, end: 59]],
+          second: [[start: 0, end: 59]]
+        ]
+      ]
   """
+  @spec to_schedule_spec(keyword() | nil) :: Proto.ScheduleSpec.t() | nil
   def to_schedule_spec(nil), do: nil
 
   def to_schedule_spec(opts) when is_list(opts) do
@@ -68,8 +82,10 @@ defmodule TemporalEx.Converter.Schedule do
   @doc """
   Builds a `Temporal.Api.Schedule.V1.IntervalSpec`.
 
-  Accepts a keyword list with `:every` (required, seconds) and `:offset` (optional, seconds).
+  Accepts a keyword list with `:every` (required, seconds) and `:offset` (optional, seconds),
+  or a bare number of seconds.
   """
+  @spec to_interval_spec(keyword() | number()) :: Proto.IntervalSpec.t()
   def to_interval_spec(opts) when is_list(opts) do
     %Temporal.Api.Schedule.V1.IntervalSpec{
       interval: Common.to_duration(Keyword.fetch!(opts, :every)),
@@ -95,7 +111,10 @@ defmodule TemporalEx.Converter.Schedule do
     * `:day_of_month`, `:month`, `:year`
     * `:day_of_week`
     * `:comment`
+
+  Left out, `:second`, `:minute` and `:hour` mean `"0"` and the others "every".
   """
+  @spec to_calendar_spec(keyword()) :: Proto.CalendarSpec.t()
   def to_calendar_spec(opts) when is_list(opts) do
     %Temporal.Api.Schedule.V1.CalendarSpec{
       second: Keyword.get(opts, :second, ""),
@@ -139,14 +158,18 @@ defmodule TemporalEx.Converter.Schedule do
 
   ## Examples
 
-      # Every 15 minutes throughout each day, every day:
-      Schedule.to_structured_calendar_spec(minute: [[start: 0, end: 59, step: 15]])
+      # Every 15 minutes throughout each day, every day (without the hours it
+      # would be 00:00, 00:15, 00:30 and 00:45 only):
+      Schedule.to_structured_calendar_spec(
+        hour: [[start: 0, end: 23]], minute: [[start: 0, end: 59, step: 15]]
+      )
 
       # 09:30 every weekday:
       Schedule.to_structured_calendar_spec(
         hour: [9], minute: [30], day_of_week: [[start: 1, end: 5]]
       )
   """
+  @spec to_structured_calendar_spec(keyword()) :: Proto.StructuredCalendarSpec.t()
   def to_structured_calendar_spec(opts) when is_list(opts) do
     %Temporal.Api.Schedule.V1.StructuredCalendarSpec{
       second: ranges_or_default(opts, :second, @second_default),
@@ -174,6 +197,7 @@ defmodule TemporalEx.Converter.Schedule do
   `:step` (defaults to 1), or a bare integer as shorthand for an exact match
   (`5` is equivalent to `[start: 5, end: 5, step: 1]`).
   """
+  @spec to_range(keyword() | integer()) :: Proto.Range.t()
   def to_range(opts) when is_list(opts) do
     start = Keyword.fetch!(opts, :start)
 
@@ -204,6 +228,7 @@ defmodule TemporalEx.Converter.Schedule do
     * `:memo` — Memo map
     * `:search_attributes` — Search attributes map
   """
+  @spec to_schedule_action(keyword() | nil, module()) :: Proto.ScheduleAction.t() | nil
   def to_schedule_action(nil, _converter), do: nil
 
   def to_schedule_action(opts, converter) when is_list(opts) do
@@ -219,8 +244,7 @@ defmodule TemporalEx.Converter.Schedule do
       workflow_task_timeout: Common.to_duration(Keyword.get(opts, :task_timeout)),
       retry_policy: Common.to_retry_policy(Keyword.get(opts, :retry_policy)),
       memo: Common.to_memo(Keyword.get(opts, :memo), converter),
-      search_attributes:
-        Common.to_search_attributes(Keyword.get(opts, :search_attributes), converter)
+      search_attributes: Common.to_search_attributes(Keyword.get(opts, :search_attributes))
     }
 
     %Temporal.Api.Schedule.V1.ScheduleAction{
@@ -233,7 +257,7 @@ defmodule TemporalEx.Converter.Schedule do
 
   ## Options
 
-    * `:overlap_policy` — Overlap policy atom (e.g., `:skip`, `:buffer_one`, `:cancel_other`, `:terminate_other`, `:allow_all`)
+    * `:overlap_policy` — Overlap policy atom, see `to_overlap_policy/1`
     * `:catchup_window` — Catchup window in seconds
     * `:pause_on_failure` — Boolean
     * `:keep_original_workflow_id` — Boolean. When `true`, each scheduled run
@@ -241,6 +265,7 @@ defmodule TemporalEx.Converter.Schedule do
       a timestamp suffix. Required for deployments that rely on fixed
       workflow IDs for conflict or reuse semantics.
   """
+  @spec to_schedule_policies(keyword() | nil) :: Proto.SchedulePolicies.t() | nil
   def to_schedule_policies(nil), do: nil
 
   def to_schedule_policies(opts) when is_list(opts) do
@@ -262,6 +287,7 @@ defmodule TemporalEx.Converter.Schedule do
     * `:limited_actions` — Boolean
     * `:remaining_actions` — Integer
   """
+  @spec to_schedule_state(keyword() | nil) :: Proto.ScheduleState.t() | nil
   def to_schedule_state(nil), do: nil
 
   def to_schedule_state(opts) when is_list(opts) do
@@ -283,6 +309,7 @@ defmodule TemporalEx.Converter.Schedule do
     * `:trigger_immediately` — Boolean or keyword list with `:overlap_policy`
     * `:backfill` — List of backfill request keyword lists
   """
+  @spec to_schedule_patch(keyword()) :: Proto.SchedulePatch.t()
   def to_schedule_patch(opts) when is_list(opts) do
     %Temporal.Api.Schedule.V1.SchedulePatch{
       pause: Keyword.get(opts, :pause, ""),
@@ -311,8 +338,11 @@ defmodule TemporalEx.Converter.Schedule do
   end
 
   @doc """
-  Converts a friendly overlap policy atom to the protobuf enum value.
+  Converts a friendly overlap policy atom to the protobuf enum value: `:skip`,
+  `:buffer_one`, `:buffer_all`, `:cancel_other`, `:terminate_other` or
+  `:allow_all`. The enum values themselves pass through.
   """
+  @spec to_overlap_policy(atom()) :: atom()
   def to_overlap_policy(nil), do: :SCHEDULE_OVERLAP_POLICY_UNSPECIFIED
   def to_overlap_policy(:skip), do: :SCHEDULE_OVERLAP_POLICY_SKIP
   def to_overlap_policy(:buffer_one), do: :SCHEDULE_OVERLAP_POLICY_BUFFER_ONE

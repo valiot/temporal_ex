@@ -3,6 +3,10 @@ defmodule TemporalEx.Converter.Common do
   Helpers for building common Temporal protobuf types from plain Elixir values.
   """
 
+  alias TemporalEx.Converter.Payload
+
+  @nanos_per_second 1_000_000_000
+
   @doc """
   Generates a fresh request ID suitable for Temporal RPC idempotency keys.
 
@@ -17,6 +21,7 @@ defmodule TemporalEx.Converter.Common do
   @doc """
   Builds a `Temporal.Api.Common.V1.WorkflowType` struct.
   """
+  @spec workflow_type(String.t()) :: Temporal.Api.Common.V1.WorkflowType.t()
   def workflow_type(name) when is_binary(name) do
     %Temporal.Api.Common.V1.WorkflowType{name: name}
   end
@@ -24,6 +29,7 @@ defmodule TemporalEx.Converter.Common do
   @doc """
   Builds a `Temporal.Api.Taskqueue.V1.TaskQueue` struct.
   """
+  @spec task_queue(String.t()) :: Temporal.Api.Taskqueue.V1.TaskQueue.t()
   def task_queue(name) when is_binary(name) do
     %Temporal.Api.Taskqueue.V1.TaskQueue{name: name}
   end
@@ -31,6 +37,8 @@ defmodule TemporalEx.Converter.Common do
   @doc """
   Builds a `Temporal.Api.Common.V1.WorkflowExecution` struct.
   """
+  @spec workflow_execution(String.t(), String.t() | nil) ::
+          Temporal.Api.Common.V1.WorkflowExecution.t()
   def workflow_execution(workflow_id, run_id \\ nil) do
     %Temporal.Api.Common.V1.WorkflowExecution{
       workflow_id: workflow_id,
@@ -42,32 +50,40 @@ defmodule TemporalEx.Converter.Common do
   Converts a duration in seconds (integer or float) to a `Google.Protobuf.Duration`.
   Accepts nil, returning nil.
   """
+  @spec to_duration(number() | nil) :: Google.Protobuf.Duration.t() | nil
   def to_duration(nil), do: nil
 
   def to_duration(seconds) when is_integer(seconds) do
     %Google.Protobuf.Duration{seconds: seconds, nanos: 0}
   end
 
+  # Rounded before it is split: rounding the fraction alone can give a whole
+  # second of nanos, which is not a valid Duration.
   def to_duration(seconds) when is_float(seconds) do
-    whole = trunc(seconds)
-    nanos = round((seconds - whole) * 1_000_000_000)
-    %Google.Protobuf.Duration{seconds: whole, nanos: nanos}
+    nanos = round(seconds * @nanos_per_second)
+
+    %Google.Protobuf.Duration{
+      seconds: div(nanos, @nanos_per_second),
+      nanos: rem(nanos, @nanos_per_second)
+    }
   end
 
   @doc """
   Converts a `Google.Protobuf.Duration` to seconds as a float.
   Returns nil for nil input.
   """
+  @spec from_duration(Google.Protobuf.Duration.t() | nil) :: float() | nil
   def from_duration(nil), do: nil
 
   def from_duration(%Google.Protobuf.Duration{seconds: seconds, nanos: nanos}) do
-    seconds + nanos / 1_000_000_000
+    seconds + nanos / @nanos_per_second
   end
 
   @doc """
   Converts a `Google.Protobuf.Timestamp` to a DateTime.
   Returns nil for nil input.
   """
+  @spec from_timestamp(Google.Protobuf.Timestamp.t() | nil) :: DateTime.t() | nil
   def from_timestamp(nil), do: nil
 
   def from_timestamp(%Google.Protobuf.Timestamp{seconds: seconds, nanos: nanos}) do
@@ -85,6 +101,7 @@ defmodule TemporalEx.Converter.Common do
   Converts a DateTime to a `Google.Protobuf.Timestamp`.
   Returns nil for nil input.
   """
+  @spec to_timestamp(DateTime.t() | nil) :: Google.Protobuf.Timestamp.t() | nil
   def to_timestamp(nil), do: nil
 
   def to_timestamp(%DateTime{} = dt) do
@@ -100,7 +117,9 @@ defmodule TemporalEx.Converter.Common do
 
   Supported keys: `:initial_interval`, `:backoff_coefficient`,
   `:maximum_interval`, `:maximum_attempts`, `:non_retryable_error_types`.
+  The intervals are in seconds. Temporal fills in what is left out.
   """
+  @spec to_retry_policy(keyword() | map() | nil) :: Temporal.Api.Common.V1.RetryPolicy.t() | nil
   def to_retry_policy(nil), do: nil
 
   def to_retry_policy(opts) when is_list(opts) do
@@ -121,31 +140,33 @@ defmodule TemporalEx.Converter.Common do
   Builds a `Temporal.Api.Common.V1.Memo` from a map, encoding values
   using the given data converter.
   """
+  @spec to_memo(map() | nil, module()) :: Temporal.Api.Common.V1.Memo.t() | nil
   def to_memo(nil, _converter), do: nil
   def to_memo(map, _converter) when map == %{}, do: nil
 
   def to_memo(map, converter) when is_map(map) do
-    fields =
-      Map.new(map, fn {key, value} ->
-        {to_string(key), TemporalEx.Converter.Payload.encode_single(value, converter)}
-      end)
-
-    %Temporal.Api.Common.V1.Memo{fields: fields}
+    %Temporal.Api.Common.V1.Memo{fields: encode_values(map, converter)}
   end
 
   @doc """
-  Builds a `Temporal.Api.Common.V1.SearchAttributes` from a map,
-  encoding values using the given data converter.
+  Builds a `Temporal.Api.Common.V1.SearchAttributes` from a map.
+
+  The values are always encoded as JSON, whatever data converter the client
+  uses: Temporal has to read them to index them, and refuses any other encoding.
   """
-  def to_search_attributes(nil, _converter), do: nil
-  def to_search_attributes(map, _converter) when map == %{}, do: nil
+  @spec to_search_attributes(map() | nil) :: Temporal.Api.Common.V1.SearchAttributes.t() | nil
+  def to_search_attributes(nil), do: nil
+  def to_search_attributes(map) when map == %{}, do: nil
 
-  def to_search_attributes(map, converter) when is_map(map) do
-    indexed_fields =
-      Map.new(map, fn {key, value} ->
-        {to_string(key), TemporalEx.Converter.Payload.encode_single(value, converter)}
-      end)
+  def to_search_attributes(map) when is_map(map) do
+    %Temporal.Api.Common.V1.SearchAttributes{
+      indexed_fields: encode_values(map, TemporalEx.DataConverter.Json)
+    }
+  end
 
-    %Temporal.Api.Common.V1.SearchAttributes{indexed_fields: indexed_fields}
+  defp encode_values(map, converter) do
+    Map.new(map, fn {key, value} ->
+      {to_string(key), Payload.encode_single(value, converter)}
+    end)
   end
 end

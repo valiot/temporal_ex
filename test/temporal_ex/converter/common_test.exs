@@ -65,6 +65,12 @@ defmodule TemporalEx.Converter.CommonTest do
       result = Common.to_duration(1.5)
       assert %Google.Protobuf.Duration{seconds: 1, nanos: 500_000_000} = result
     end
+
+    # `nanos` must stay below one second.
+    test "carries a fraction that rounds up into the seconds" do
+      result = Common.to_duration(1.9999999999)
+      assert %Google.Protobuf.Duration{seconds: 2, nanos: 0} = result
+    end
   end
 
   describe "from_duration/1" do
